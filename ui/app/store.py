@@ -123,6 +123,8 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 -- What she saved while writing this reply: [{"about": "them" | "me", "fact": "...", "forgotten": true?}].
 -- A fact the owner took back out stays here, marked forgotten: a wrong one to learn from.
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS remembered JSONB;
+-- The earlier message in the chat this one answers, quoted above it; a quoted message that is deleted leaves none.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to BIGINT REFERENCES messages(id) ON DELETE SET NULL;
 -- Socia's sign-in to the owner's Luna apps: its OAuth client at Sentia's sign-on and the
 -- tokens the owner approved. One row; no refresh token means not connected.
 CREATE TABLE IF NOT EXISTS apps_connection (
@@ -205,7 +207,12 @@ def without_fact(text: str, about: str, fact: str) -> tuple[str, bool]:
 
 
 MESSAGE_COLUMNS = """m.id, m.chat_id, m.role, m.content, m.image_id, m.photo_note, m.reaction, m.apps, m.created_at, m.edited_at, m.remembered,
-                     i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file"""
+                     i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file,
+                     m.reply_to, r.role AS reply_role, r.content AS reply_content, r.image_id AS reply_image_id,
+                     r.photo_note AS reply_photo_note, ri.kind AS reply_image_kind, ri.prompt AS reply_image_prompt"""
+# A message with its picture, and the message it replies to with that one's picture.
+MESSAGE_FROM = ("messages m LEFT JOIN images i ON i.id = m.image_id "
+                "LEFT JOIN messages r ON r.id = m.reply_to LEFT JOIN images ri ON ri.id = r.image_id")
 
 
 class SociaStore:
@@ -530,15 +537,15 @@ class SociaStore:
 
     def add_message(self, chat_id: int, role: str, content: str, image_id: int | None = None,
                     photo_note: str | None = None, apps: list[dict[str, str]] | None = None,
-                    remembered: list[dict[str, str]] | None = None) -> dict[str, Any]:
+                    remembered: list[dict[str, str]] | None = None, reply_to: int | None = None) -> dict[str, Any]:
         with self.connect() as db:
             row = db.execute(
-                "INSERT INTO messages (chat_id, role, content, image_id, photo_note, apps, remembered) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                "INSERT INTO messages (chat_id, role, content, image_id, photo_note, apps, remembered, reply_to) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (chat_id, role, content, image_id, photo_note, Jsonb(apps) if apps else None,
-                 Jsonb(remembered) if remembered else None)).fetchone()
+                 Jsonb(remembered) if remembered else None, reply_to)).fetchone()
             db.execute("UPDATE chats SET updated_at = now() WHERE id = %s", (chat_id,))
-            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN images i ON i.id = m.image_id "
+            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                               "WHERE m.id = %s", (row["id"],)).fetchone()
 
     def set_photo_note(self, message_id: int, note: str) -> None:
@@ -549,7 +556,7 @@ class SociaStore:
         """A chat's latest messages, oldest first; ``before`` pages further back."""
         with self.connect() as db:
             rows = db.execute(
-                f"SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN images i ON i.id = m.image_id "
+                f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                 "WHERE m.chat_id = %(chat)s AND (%(before)s::bigint IS NULL OR m.id < %(before)s) "
                 "ORDER BY m.id DESC LIMIT %(limit)s",
                 {"chat": chat_id, "before": before, "limit": limit}).fetchall()
@@ -595,7 +602,7 @@ class SociaStore:
                              (content, message_id)).fetchone()
             if row is None:
                 return None
-            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN images i ON i.id = m.image_id "
+            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                               "WHERE m.id = %s", (message_id,)).fetchone()
 
     def forget_remembered(self, message_id: int, index: int) -> tuple[dict[str, Any], bool] | None:
@@ -623,7 +630,7 @@ class SociaStore:
                                "updated_at = now() WHERE id = %s", (about, row["companion_id"]))
             items[index] = {**item, "forgotten": True}
             db.execute("UPDATE messages SET remembered = %s WHERE id = %s", (Jsonb(items), message_id))
-            message = db.execute(f"SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN images i ON i.id = m.image_id "
+            message = db.execute(f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                                  "WHERE m.id = %s", (message_id,)).fetchone()
         return message, found
 
@@ -633,7 +640,7 @@ class SociaStore:
             row = db.execute("UPDATE messages SET reaction = %s WHERE id = %s RETURNING id", (reaction, message_id)).fetchone()
             if row is None:
                 return None
-            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM messages m LEFT JOIN images i ON i.id = m.image_id "
+            return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                               "WHERE m.id = %s", (message_id,)).fetchone()
 
     def last_photo(self, chat_id: int) -> dict[str, Any] | None:

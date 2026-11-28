@@ -634,6 +634,7 @@ function messageElement(message) {
   const element = document.createElement("div");
   element.className = `sc-message sc-${message.role}`;
   if (message.id) element.dataset.id = message.id;
+  if (message.reply_to) element.append(quoteElement(message.reply_to));
   if (message.image_url) {
     // The picture with its download button in the corner; saved with the date in its name.
     const figure = document.createElement("div");
@@ -662,10 +663,11 @@ function messageElement(message) {
   if (message.role === "luna" && message.id) {
     // A double tap on what she said or sent puts a heart on it, or takes it off, as on a phone.
     element.addEventListener("dblclick", (event) => {
-      if (event.target.closest(".sc-meta, .sc-meta-action, .sc-reactions")) return;
+      if (event.target.closest(".sc-meta, .sc-meta-action, .sc-reactions, .sc-quote")) return;
       react(message.id, element.dataset.reaction === REACTIONS()[0] ? null : REACTIONS()[0]);
     });
   }
+  if (message.id) swipeToReply(element, message);
   if (message.apps?.length) element.append(usedApps(message.apps));
   if (message.remembered?.length) element.append(rememberedLine(message));
   element.append(meta(message));
@@ -796,6 +798,7 @@ const META_ICONS = {
   download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
   react: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><path d="M9 9.5h.01"/><path d="M15 9.5h.01"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
   delete: '<path d="M4 7h16"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/>',
 };
 
@@ -816,6 +819,11 @@ function meta(message) {
   const time = new Date(message.created_at);
   line.append(time.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }));
   if (message.edited) line.append(element("span", { className: "sc-edited", textContent: "edited" }));
+  if (message.id) {
+    const answer = metaAction("button", "reply", "Reply to this message");
+    answer.addEventListener("click", () => startReply(message));
+    line.append(answer);
+  }
   if (message.id && message.role === "luna") {
     const add = metaAction("button", "react", "React to this message");
     add.addEventListener("click", (event) => openReactions(message.id, event.currentTarget));
@@ -892,12 +900,99 @@ async function deleteMessage(id, element) {
     alert(error || "That message could not be deleted.");
     return;
   }
+  if (state.replyTo?.id === id) clearReply();
   const day = element?.previousElementSibling;
   element?.remove();
   // A day with no messages left loses its heading too.
   if (day?.classList.contains("sc-day") && (!day.nextElementSibling || day.nextElementSibling.classList.contains("sc-day"))) {
     day.remove();
   }
+}
+
+// Replies: one of the chat's messages quoted above yours, as in a phone's messenger. The quote shows who sent it,
+// its words and its picture; tapping it goes back to that message and lights it up.
+function whoSent(role) {
+  return role === "luna" ? (state.her?.name ?? "Her") : "You";
+}
+
+function quoteContent(quoted) {
+  const words = quoted.content
+    || (quoted.image_url ? (quoted.image_kind === "generated" ? "Picture" : "Photo") : "Message");
+  const body = element("span", { className: "sc-quote-text" },
+    element("strong", { className: `sc-quote-who sc-quote-who-${quoted.role}`, textContent: whoSent(quoted.role) }),
+    element("span", { className: "sc-quote-words", textContent: words }));
+  const thumb = quoted.image_url ? element("img", { className: "sc-quote-thumb", src: quoted.image_url, alt: "", loading: "lazy" }) : null;
+  return [body, thumb].filter(Boolean);
+}
+
+function quoteElement(quoted) {
+  const quote = element("button", { type: "button", className: `sc-quote sc-quote-${quoted.role}` }, ...quoteContent(quoted));
+  quote.title = "Go to this message";
+  quote.setAttribute("aria-label", `Replying to ${whoSent(quoted.role)}: ${quoted.content || "a picture"}. Go to that message.`);
+  quote.addEventListener("click", () => goToMessage(quoted.id));
+  return quote;
+}
+
+function startReply(message) {
+  if (!message?.id) return;
+  state.replyTo = { id: message.id, role: message.role, content: message.content || "",
+                    image_url: message.image_url || null, image_kind: message.image_kind || null };
+  const box = $("replying");
+  $("replying-quote").replaceChildren(element("span", { className: "sc-replying-label", textContent: "Replying to" }),
+    ...quoteContent(state.replyTo));
+  box.hidden = false;
+  text.focus();
+}
+
+function clearReply() {
+  state.replyTo = null;
+  $("replying").hidden = true;
+  $("replying-quote").replaceChildren();
+}
+
+// Back to a quoted message: earlier pages load until it is found; then it is centered and lights up for a moment.
+async function goToMessage(id) {
+  const chat = state.chat;
+  let target = list.querySelector(`.sc-message[data-id="${id}"]`);
+  for (let pages = 0; !target && pages < 50 && !$("older").hidden && state.oldest && state.chat === chat; pages++) {
+    await loadMessages(state.oldest);
+    target = list.querySelector(`.sc-message[data-id="${id}"]`);
+  }
+  if (!target) { setPresence("that message is no longer here"); return; }
+  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  target.scrollIntoView({ block: "center", behavior: smooth ? "smooth" : "auto" });
+  target.classList.remove("sc-highlight");
+  void target.offsetWidth; // restarts the glow when the same message is chosen again
+  target.classList.add("sc-highlight");
+  clearTimeout(target.highlightTimer);
+  target.highlightTimer = setTimeout(() => target.classList.remove("sc-highlight"), 2200);
+}
+
+// On a touch screen, a message pulled to the right replies to it, as in a phone's messenger.
+function swipeToReply(item, message) {
+  let start = null;
+  item.addEventListener("touchstart", (event) => {
+    if (event.touches.length !== 1 || event.target.closest("textarea, .sc-edit-form")) { start = null; return; }
+    start = { x: event.touches[0].clientX, y: event.touches[0].clientY, pulled: 0, sideways: null };
+  }, { passive: true });
+  item.addEventListener("touchmove", (event) => {
+    if (!start) return;
+    const dx = event.touches[0].clientX - start.x;
+    const dy = event.touches[0].clientY - start.y;
+    if (start.sideways === null && Math.hypot(dx, dy) > 8) start.sideways = Math.abs(dx) > Math.abs(dy) * 1.5 && dx > 0;
+    if (!start.sideways) return;
+    start.pulled = Math.max(0, Math.min(dx, 90));
+    item.style.transform = `translateX(${start.pulled * 0.6}px)`;
+    item.classList.toggle("sc-pulled", start.pulled >= 60);
+  }, { passive: true });
+  const end = () => {
+    if (start?.pulled >= 60) startReply(message);
+    item.style.transform = "";
+    item.classList.remove("sc-pulled");
+    start = null;
+  };
+  item.addEventListener("touchend", end);
+  item.addEventListener("touchcancel", end);
 }
 
 function daySeparator(date) {
@@ -979,6 +1074,7 @@ function saveDraft(key = draftKey()) {
 function openChat(chat) {
   if (state.sending) { setPresence("wait for her reply first"); return; }
   showChat(chat);
+  clearReply();
   text.value = stored(draftKey(chat), "");
   resize();
   list.replaceChildren();
@@ -1163,6 +1259,8 @@ async function send(words) {
   form.append("text", message);
   form.append("companion_id", state.her.id);
   if (state.chat) form.append("chat_id", state.chat.id);
+  const replying = state.replyTo;
+  if (replying && state.chat) form.append("reply_to", replying.id);
   form.append("timezone", Intl.DateTimeFormat().resolvedOptions().timeZone || "");
   const photos = [...state.photos];
   photos.forEach((photo) => form.append("photo", photo));
@@ -1171,6 +1269,7 @@ async function send(words) {
   resize();
   saveDraft(draft);
   clearPhoto();
+  clearReply();
   closeEmoji();
   const reply = replyElement();
   reply.element.remove();
@@ -1195,6 +1294,8 @@ async function send(words) {
       resize();
       saveDraft();
     }
+    // Not sent: still a reply to the same message.
+    if (!reply.arrived && replying && !state.replyTo) startReply(replying);
     if (!reply.element.isConnected) list.append(reply.element);
     handle({ type: "error", text: error.message }, reply);
     reply.typing.remove();
@@ -1825,7 +1926,9 @@ function wire() {
   text.addEventListener("input", () => { resize(); saveDraft(); });
   text.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); }
+    if (event.key === "Escape" && state.replyTo) { event.preventDefault(); clearReply(); }
   });
+  $("replying-cancel").addEventListener("click", () => { clearReply(); text.focus(); });
   $("photo").addEventListener("change", () => {
     const files = [...$("photo").files];
     $("photo").value = "";

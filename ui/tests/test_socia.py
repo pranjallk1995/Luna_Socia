@@ -16,7 +16,7 @@ import httpx
 from PIL import Image
 from starlette.testclient import TestClient
 
-from app.chat import (TOGETHER, plain_description, unanswered, written_picture, shown_part, ASKS_FOR_PICTURE, asks_for_picture, PICTURE_PROMISE, written_calls, written_reactions, written_remembers, clean_name, Conversation, model_messages, with_secret_nudge, without_written_pictures,
+from app.chat import (quoted, reply_note, serialize, TOGETHER, plain_description, unanswered, written_picture, shown_part, ASKS_FOR_PICTURE, asks_for_picture, PICTURE_PROMISE, written_calls, written_reactions, written_remembers, clean_name, Conversation, model_messages, with_secret_nudge, without_written_pictures,
                       written_notes, written_picture)
 from app.memory import ExportError, MemoryReader, fact_lines, facts_about_her, facts_about_them, parse_export, their_words
 from app.config import SociaConfig
@@ -279,13 +279,18 @@ class MemoryStore:
             past["likes"] += any(m["image_id"] == row["image_id"] and m["reaction"] in liked for m in self.messages)
         return history
 
-    def add_message(self, chat_id, role, content, image_id=None, photo_note=None, apps=None, remembered=None):
+    def add_message(self, chat_id, role, content, image_id=None, photo_note=None, apps=None, remembered=None,
+                    reply_to=None):
         image = self.image(image_id) if image_id else None
+        quoted = next((m for m in self.messages if m["id"] == reply_to), None) if reply_to else None
         row = {"id": len(self.messages) + 1, "chat_id": chat_id, "role": role, "content": content,
                "image_id": image_id, "photo_note": photo_note, "reaction": None, "apps": apps or None, "created_at": NOW, "edited_at": None,
                "remembered": remembered or None,
                "image_kind": image and image["kind"], "image_prompt": image and image["prompt"],
-               "image_file": image and image["file"]}
+               "image_file": image and image["file"], "reply_to": reply_to,
+               "reply_role": quoted and quoted["role"], "reply_content": quoted and quoted["content"],
+               "reply_image_id": quoted and quoted["image_id"], "reply_photo_note": quoted and quoted["photo_note"],
+               "reply_image_kind": quoted and quoted["image_kind"], "reply_image_prompt": quoted and quoted["image_prompt"]}
         self.messages.append(row)
         return row
 
@@ -629,7 +634,8 @@ class ConversationTests(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def run_turn(self, rounds, text="", photo=None, chat_id=None, her=None, completion=None, apps=None, faces=None):
+    def run_turn(self, rounds, text="", photo=None, chat_id=None, her=None, completion=None, apps=None, faces=None,
+                 reply_to=None):
         seen: dict = {"name": completion} if completion else {}
         ollama_transport, images_transport = fake_services(rounds, seen)
         conversation = Conversation(self.config, self.store, Ollama(self.config, ollama_transport),
@@ -637,13 +643,49 @@ class ConversationTests(unittest.TestCase):
 
         async def collect():
             companion = self.store.companion((her or self.her)["id"])
-            events = [event async for event in conversation.send(companion, chat_id, text, photo, "Pranjall", "Asia/Kolkata")]
+            events = [event async for event in conversation.send(companion, chat_id, text, photo, "Pranjall", "Asia/Kolkata",
+                                                                 reply_to)]
             await asyncio.gather(*conversation.background)
             return events
 
         import app.images
         app.images.POLL_SECONDS = 0
         return asyncio.run(collect()), seen
+
+    def test_a_reply_is_stored_quoted_and_read_by_her(self):
+        chat = self.store.create_chat(self.her["id"])
+        image = self.store.add_image(chat["id"], "generated", "luna.png", "me on the balcony at sunset")
+        hers = self.store.add_message(chat["id"], "luna", "Look where I am 😘", image)
+        events, seen = self.run_turn([[{"content": "Isn't it pretty? ❤️"}]], text="Where is this?", chat_id=chat["id"],
+                                     reply_to=hers["id"])
+        mine = next(event["message"] for event in events if event["type"] == "user")
+        self.assertEqual(mine["reply_to"], {"id": hers["id"], "role": "luna", "content": "Look where I am 😘",
+                                            "image_url": f"/api/images/{image}", "image_kind": "generated"})
+        said = [m["content"] for m in streamed(seen)[0]["messages"] if m["role"] == "user"][-1]
+        self.assertEqual(said, '[Replying to your message: "Look where I am 😘"; your picture of me on the balcony at sunset]\n'
+                               "Where is this?")
+        # With several photos, the words (the last message) carry the reply.
+        events, _ = self.run_turn([[{"content": "Cute!"}]], text="Like this one", photo=[png("red"), png("blue")],
+                                  chat_id=chat["id"], reply_to=hers["id"])
+        sent = [event["message"] for event in events if event["type"] == "user"]
+        self.assertEqual([bool(m["reply_to"]) for m in sent], [False, True])
+
+    def test_what_a_reply_quotes(self):
+        row = {"reply_to": 4, "reply_role": "user", "reply_content": "  my  new\nbike ", "reply_image_id": 9,
+               "reply_photo_note": "A red bicycle by a wall.", "reply_image_kind": "photo", "reply_image_prompt": None}
+        self.assertEqual(quoted(row), {"id": 4, "role": "user", "content": "my new bike", "image_url": "/api/images/9",
+                                       "image_kind": "photo"})
+        self.assertEqual(reply_note(row), '[Replying to their own message: "my new bike"; their photo: A red bicycle by a wall.]')
+        self.assertEqual(reply_note({**row, "reply_content": ""}), "[Replying to their own message: their photo: A red bicycle by a wall.]")
+        self.assertEqual(len(quoted({**row, "reply_content": "word " * 200})["content"]), 280)
+        # Nothing quoted, or the quoted message was deleted (its id set to null, so no role either).
+        self.assertIsNone(quoted({"reply_to": None}))
+        self.assertEqual(reply_note({"reply_to": None}), "")
+        self.assertIsNone(quoted({**row, "reply_to": None, "reply_role": None}))
+        rows = [{"role": "user", "content": "hello", "reply_to": None}, {"role": "luna", "content": "hey"},
+                {"role": "user", "content": "this!", **{k: v for k, v in row.items()}, "reply_role": "luna",
+                 "reply_content": "hey", "reply_image_id": None}]
+        self.assertEqual(model_messages(rows)[-1]["content"], '[Replying to your message: "hey"]\nthis!')
 
     def test_a_picture_she_promises_but_does_not_take_is_taken(self):
         description = "I lie on my bed under a warm lamp, a mirror selfie, smiling at you."
@@ -1477,6 +1519,19 @@ class GateTests(unittest.TestCase):
             self.assertIn("Luna could not answer: camera fell", body)
         finally:
             web.KEEPALIVE_SECONDS = keepalive
+
+    def test_a_reply_must_quote_a_message_of_the_same_chat(self):
+        client = self.owner()
+        her = self.store.create_companion("Luna", {}, "af_heart")
+        chat = self.store.create_chat(her["id"])
+        other = self.store.create_chat(her["id"])
+        elsewhere = self.store.add_message(other["id"], "luna", "Hi from the other chat")
+        send = lambda **data: client.post("/api/send", data={"text": "hi", "companion_id": str(her["id"]), **data}).status_code  # noqa: E731
+        self.assertEqual(send(chat_id=str(chat["id"]), reply_to=str(elsewhere["id"])), 404)
+        self.assertEqual(send(chat_id=str(chat["id"]), reply_to="99"), 404)
+        self.assertEqual(send(chat_id=str(chat["id"]), reply_to="x"), 400)
+        # A new chat has nothing to reply to yet.
+        self.assertEqual(send(reply_to=str(elsewhere["id"])), 404)
 
     def test_sending_to_a_deleted_chat_or_girlfriend_is_refused(self):
         client = self.owner()

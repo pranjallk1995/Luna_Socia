@@ -525,3 +525,48 @@ button, textarea, input, select { font: inherit; color: inherit; }
 .sc-profile-actions { flex: 0 1 16rem; }
 .sc-group:has(> .sc-profile-row) > h3 { text-align: center; }
 .sc-about-text .sc-about-more { list-style: none; margin-left: -1.1rem; color: var(--lv-muted); font-size: var(--luna-text-small); }
+/* Replies: the quoted message above yours, the bar above the message box while you write one, and the glow on a
+   message you went back to from its quote. */
+.sc-quote {
+  display: flex; align-items: center; gap: 0.55rem; max-width: 100%; min-width: 9rem; margin-bottom: 0.2rem;
+  padding: 0.35rem 0.4rem 0.35rem 0.6rem; border: 0; border-left: 3px solid var(--lv-strong); border-radius: 0.7rem;
+  background: rgba(255, 255, 255, 0.06); color: var(--lv-text); font: inherit; text-align: left; cursor: pointer;
+}
+.sc-quote:hover { background: var(--lv-control-hover); }
+.sc-quote-luna { border-left-color: #c4a3ff; }
+.sc-quote-text { display: grid; gap: 0.05rem; min-width: 0; flex: 1 1 auto; }
+.sc-quote-who { font-size: 0.72rem; font-weight: 650; }
+.sc-quote-who-luna { color: #c4a3ff; }
+.sc-quote-words {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  color: var(--lv-muted); font-size: 0.78rem; overflow-wrap: anywhere;
+}
+.sc-quote-thumb { flex: 0 0 auto; width: 2.6rem; height: 2.6rem; border-radius: 0.4rem; object-fit: cover; background: var(--lv-control); }
+.sc-reply { opacity: 0; transition: opacity 0.15s; }
+.sc-message:hover .sc-reply, .sc-message:focus-within .sc-reply { opacity: 1; }
+@media (hover: none) { .sc-reply { opacity: 1; } }
+.sc-message { transition: transform 0.12s ease-out; }
+.sc-message.sc-pulled .sc-reply { opacity: 1; color: var(--lv-text); }
+.sc-highlight > .sc-bubble-row .sc-bubble, .sc-highlight > .sc-figure { animation: sc-glow 2.2s ease-out; }
+@keyframes sc-glow {
+  0%, 35% { box-shadow: 0 0 0 3px var(--lv-accent), 0 0 1.4rem rgba(196, 163, 255, 0.55); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.sc-highlight > .sc-figure { border-radius: 1rem; }
+@media (prefers-reduced-motion: reduce) {
+  .sc-message { transition: none; }
+  .sc-highlight > .sc-bubble-row .sc-bubble, .sc-highlight > .sc-figure { animation: none; box-shadow: 0 0 0 3px var(--lv-accent); }
+}
+.sc-replying {
+  display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem; padding: 0.35rem 0.4rem 0.35rem 0.65rem;
+  border-left: 3px solid #c4a3ff; border-radius: 0.6rem; background: var(--lv-control);
+}
+.sc-replying[hidden] { display: none; }
+.sc-replying-quote { display: flex; align-items: center; gap: 0.55rem; flex: 1 1 auto; min-width: 0; }
+.sc-replying-label { flex: 0 0 auto; color: var(--lv-muted); font-size: 0.72rem; }
+.sc-replying-cancel {
+  flex: 0 0 auto; width: 2rem; height: 2rem; padding: 0; border: 0; border-radius: 50%; background: none;
+  color: var(--lv-muted); font-size: 1.2rem; line-height: 1; cursor: pointer;
+}
+.sc-replying-cancel:hover { background: var(--lv-control-hover); color: var(--lv-text); }
+@media (pointer: coarse) { .sc-replying-cancel { width: 2.75rem; height: 2.75rem; } }

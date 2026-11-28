@@ -187,6 +187,41 @@ def with_secret_nudge(messages: list[dict[str, Any]], notes: str) -> list[dict[s
     return [*messages[:-1], {**messages[-1], "content": f"{messages[-1]['content']}\n{SECRET_NUDGE}"}]
 
 
+QUOTE_CHARS = 280
+
+
+def quoted(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The earlier message a message replies to, as the page quotes it: who sent it, its words (shortened) and its
+    picture; None when it replies to nothing, or to a message since deleted."""
+    if not row.get("reply_to") or not row.get("reply_role"):
+        return None
+    content = " ".join((row.get("reply_content") or "").split())
+    return {
+        "id": row["reply_to"],
+        "role": row["reply_role"],
+        "content": content if len(content) <= QUOTE_CHARS else content[:QUOTE_CHARS - 1].rstrip() + "…",
+        "image_url": f"/api/images/{row['reply_image_id']}" if row.get("reply_image_id") else None,
+        "image_kind": row.get("reply_image_kind"),
+    }
+
+
+def reply_note(row: dict[str, Any]) -> str:
+    """What the owner is replying to, as a note in brackets before their words, so she knows which message they
+    mean: her words or theirs, and what its photo or picture showed. Empty when they reply to nothing."""
+    if not row.get("reply_to") or not row.get("reply_role"):
+        return ""
+    whose = "your" if row["reply_role"] == "luna" else "their own"
+    words = " ".join(without_written_pictures(row.get("reply_content") or "").split())
+    words = words if len(words) <= QUOTE_CHARS else words[:QUOTE_CHARS - 1].rstrip() + "…"
+    shown = ""
+    if row.get("reply_image_kind") == "generated":
+        shown = f"your picture of {row['reply_image_prompt']}" if row.get("reply_image_prompt") else "your picture"
+    elif row.get("reply_image_id"):
+        shown = f"their photo: {row['reply_photo_note']}" if row.get("reply_photo_note") else "their photo"
+    said = "; ".join(part for part in (f'"{words}"' if words else "", shown) if part)
+    return f"[Replying to {whose} message: {said}]" if said else f"[Replying to {whose} message]"
+
+
 def serialize(row: dict[str, Any]) -> dict[str, Any]:
     """A message as the page shows it."""
     return {
@@ -200,6 +235,7 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "apps": row.get("apps") or [],
         "created_at": row["created_at"].isoformat(),
         "edited": row.get("edited_at") is not None,
+        "reply_to": quoted(row),
         # What she saved with this reply, each with its place in the list (to forget it by); not the forgotten.
         "remembered": [{"index": index, "about": item.get("about"), "fact": item.get("fact")}
                        for index, item in enumerate(row.get("remembered") or []) if not item.get("forgotten")],
@@ -349,7 +385,7 @@ def model_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if row["role"] == "user":
             if row.get("photo_note"):
                 content = f"{content}\n[Photo: {row['photo_note']}]".strip()
-            content = "\n".join([*reacted, content]).strip()
+            content = "\n".join(part for part in [*reacted, reply_note(row), content] if part).strip()
             reacted = []
             messages.append({"role": "user", "content": content})
         else:
@@ -514,11 +550,13 @@ class Conversation:
         return name
 
     async def send(self, companion: dict[str, Any], chat_id: int | None, text: str,
-                   photo: bytes | list[bytes] | None, name: str, timezone: str | None) -> AsyncIterator[dict[str, Any]]:
+                   photo: bytes | list[bytes] | None, name: str, timezone: str | None,
+                   reply_to: int | None = None) -> AsyncIterator[dict[str, Any]]:
         """Store what was sent, then stream her answer as events for the page.
 
         Several photos (up to PHOTOS_SEEN, as many as she sees at once) are a message each, the text with
-        the last, and she answers them together. Without a chat, a new one with her is started and named
+        the last, and she answers them together. ``reply_to`` is an earlier message of the chat that the
+        words (the last message) answer, quoted above them. Without a chat, a new one with her is started and named
         after this message.
         """
         photos = [p for p in (photo if isinstance(photo, list) else [photo]) if p][:SociaConfig.PHOTOS_SEEN]
@@ -534,11 +572,12 @@ class Conversation:
                 data = await asyncio.to_thread(normalized_photo, data)
                 image_id = await asyncio.to_thread(self.store.add_image, chat_id, "photo", self.save_file(data, ".jpg"))
                 last = index == len(photos) - 1
-                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", image_id)
+                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", image_id,
+                                               reply_to=reply_to if last else None)
                 sent_photos.append((sent, data))
                 yield {"type": "user", "message": serialize(sent)}
             if not photos:
-                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text, None)
+                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text, None, reply_to=reply_to)
                 yield {"type": "user", "message": serialize(sent)}
             if photos:
                 yield {"type": "status", "text": "Looking at your photo" + ("s" if len(photos) > 1 else "")}

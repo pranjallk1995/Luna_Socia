@@ -361,8 +361,14 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
             chat_id = int(form["chat_id"]) if form.get("chat_id") else None
             # One of your messages to answer again, after you edited it; what came after it goes.
             resend = int(form["resend"]) if form.get("resend") else None
+            # An earlier message of this chat that yours answers, quoted above it.
+            reply_to = int(form["reply_to"]) if form.get("reply_to") else None
         except ValueError:
-            return JSONResponse({"error": "companion_id, chat_id and resend must be ids"}, 400)
+            return JSONResponse({"error": "companion_id, chat_id, resend and reply_to must be ids"}, 400)
+        if reply_to is not None:
+            quoted = await asyncio.to_thread(store.message, reply_to)
+            if quoted is None or chat_id is None or quoted["chat_id"] != chat_id:
+                return JSONResponse({"error": "The message you replied to is not in this chat any more."}, 404)
         if resend is not None:
             again = await asyncio.to_thread(store.message, resend)
             if again is None or again["role"] != "user" or chat_id is None or again["chat_id"] != chat_id:
@@ -388,7 +394,7 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
                 answer = (conversation.resend(row, chat_id, resend, await owner_name(user), str(form.get("timezone") or ""))
                           if resend is not None else
                           conversation.send(row, chat_id, text, photo or None, await owner_name(user),
-                                            str(form.get("timezone") or "")))
+                                            str(form.get("timezone") or ""), reply_to))
                 async for event in answer:
                     queue.put_nowait(event)
             except Exception as error:  # noqa: BLE001 - shown in the chat
