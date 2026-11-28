@@ -37,6 +37,7 @@ from app import model_usage
 from app.memory import ExportError, MemoryReader, parse_export
 from app.persona import CHOICES, DEFAULT_PERSONA, REACTIONS, STYLES, VOICE_IDS, VOICES, clean_persona, example
 from app.store import SociaStore
+from app.visia import HiddenVault, VisiaError
 from app.voice import SAMPLE, Voice
 
 logger = logging.getLogger("socia")
@@ -112,8 +113,9 @@ def first_name(user: dict[str, Any]) -> str:
 
 def create_app(config: SociaConfig, store: SociaStore, conversation: Conversation, images: ImageService, voice: Voice,
                auth_transport: httpx.AsyncBaseTransport | None = None, reader: MemoryReader | None = None,
-               apps: LunaApps | None = None) -> Starlette:
+               apps: LunaApps | None = None, vault: HiddenVault | None = None) -> Starlette:
     sessions = Sessions(config, auth_transport)
+    vault = vault or HiddenVault(config)
     samples: dict[str, bytes] = {}
 
     async def owner(request: Request) -> dict[str, Any] | Response:
@@ -434,6 +436,25 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
             return FileResponse(path, filename=download_name(row, path.suffix),
                                 headers={"Cache-Control": "private, no-cache"})
         return FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+    async def keep_hidden(request: Request) -> Response:
+        """Keep a chat picture (hers or your photo) among your hidden images in Luna Visia, once."""
+        user = await owner(request)
+        if isinstance(user, Response):
+            return user
+        row = await asyncio.to_thread(store.image, int(request.path_params["image_id"]))
+        path = config.images_dir / row["file"] if row else None
+        if not path or not path.exists():
+            return JSONResponse({"error": "no such image"}, 404)
+        if row.get("visia_hidden"):
+            return JSONResponse({"name": row["visia_hidden"], "status": "duplicate"})
+        tags = [row["companion_name"].casefold()] if row["kind"] == "generated" and row.get("companion_name") else ["photo"]
+        try:
+            kept = await vault.keep(await asyncio.to_thread(path.read_bytes), download_name(row, ""), tags)
+        except VisiaError as error:
+            return JSONResponse({"error": str(error)}, 502)
+        await asyncio.to_thread(store.set_visia_hidden, row["id"], kept["name"])
+        return JSONResponse({"name": kept["name"], "status": kept.get("status", "created")})
 
     async def profile(request: Request) -> Response:
         row = await her(request)
@@ -894,6 +915,7 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
         Route("/api/messages/{message_id:int}/remembered/{index:int}", forget, methods=["DELETE"]),
         Route("/api/send", send, methods=["POST"]),
         Route("/api/images/{image_id:int}", image),
+        Route("/api/images/{image_id:int}/visia-hidden", keep_hidden, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speech/{message_id:int}", speech),
         Route("/api/status", status),

@@ -643,6 +643,7 @@ function messageElement(message) {
     save.classList.add("sc-picture-save");
     save.href = `${message.image_url}?download=1`;
     figure.append(picture(message.image_url), save);
+    if (message.id) figure.append(keepHiddenButton(message));
     element.append(figure);
   }
   if (message.content) {
@@ -798,6 +799,8 @@ const META_ICONS = {
   download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
   react: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><path d="M9 9.5h.01"/><path d="M15 9.5h.01"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  hide: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  hidden: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="m9 16 2 2 4-4"/>',
   reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
   delete: '<path d="M4 7h16"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/>',
 };
@@ -907,6 +910,40 @@ async function deleteMessage(id, element) {
   if (day?.classList.contains("sc-day") && (!day.nextElementSibling || day.nextElementSibling.classList.contains("sc-day"))) {
     day.remove();
   }
+}
+
+// The lock on a picture keeps it among your hidden images in Luna Visia, behind your hidden-items PIN: never in the
+// gallery, its searches, or any app's tools. Once kept, the lock shows a tick.
+function keepHiddenButton(message) {
+  const kept = (name) => {
+    const done = metaAction("button", "hidden", `In your hidden images in Luna Visia, as ${name}`);
+    done.classList.add("sc-picture-hide", "sc-kept");
+    done.disabled = true;
+    return done;
+  };
+  if (message.visia_hidden) return kept(message.visia_hidden);
+  const button = metaAction("button", "hide", "Keep in your hidden images in Luna Visia");
+  button.classList.add("sc-picture-hide");
+  button.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    const imageId = message.image_url.split("/").pop();
+    button.disabled = true;
+    button.classList.add("sc-busy");
+    setPresence("keeping it in Luna Visia…", true);
+    const reply = await fetch(`/api/images/${imageId}/visia-hidden`, { method: "POST" }).catch(() => null);
+    const body = (await reply?.json().catch(() => null)) || {};
+    setPresence("online");
+    if (!reply?.ok) {
+      button.disabled = false;
+      button.classList.remove("sc-busy");
+      alert(body.error || "Luna Visia did not keep it.");
+      return;
+    }
+    message.visia_hidden = body.name;
+    button.replaceWith(kept(body.name));
+    setPresence(body.status === "duplicate" ? "already in your hidden images" : "kept in your hidden images");
+  });
+  return button;
 }
 
 // Replies: one of the chat's messages quoted above yours, as in a phone's messenger. The quote shows who sent it,

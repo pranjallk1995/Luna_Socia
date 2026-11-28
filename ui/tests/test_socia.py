@@ -256,6 +256,9 @@ class MemoryStore:
     def image(self, image_id):
         return next((i for i in self.images if i["id"] == image_id), None)
 
+    def set_visia_hidden(self, image_id, name):
+        self.image(image_id)["visia_hidden"] = name
+
     def delete_after(self, chat_id, message_id):
         gone = [m for m in self.messages if m["chat_id"] == chat_id and m["id"] > message_id]
         self.messages = [m for m in self.messages if m not in gone]
@@ -1301,7 +1304,7 @@ class FakeVoice:
 
 
 class GateTests(unittest.TestCase):
-    def client(self, user, cfg=None, reader=None):
+    def client(self, user, cfg=None, reader=None, vault=None):
         def auth(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=user) if user else httpx.Response(401, json={})
 
@@ -1309,11 +1312,12 @@ class GateTests(unittest.TestCase):
         cfg = cfg or config()
         self.voice = FakeVoice()
         self.conversation = Conversation(cfg, store, None, None)
-        app = create_app(cfg, store, self.conversation, None, self.voice, httpx.MockTransport(auth), reader=reader)
+        app = create_app(cfg, store, self.conversation, None, self.voice, httpx.MockTransport(auth), reader=reader,
+                         vault=vault)
         return TestClient(app, follow_redirects=False)
 
-    def owner(self, cfg=None, reader=None):
-        client = self.client({"user_id": "owner", "name": "Pranjall Kumar"}, cfg, reader)
+    def owner(self, cfg=None, reader=None, vault=None):
+        client = self.client({"user_id": "owner", "name": "Pranjall Kumar"}, cfg, reader, vault)
         client.cookies.set("luna_sso", "token")
         return client
 
@@ -2192,6 +2196,73 @@ class VoiceDeviceTests(unittest.TestCase):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_a_picture_is_kept_among_the_owners_hidden_images_in_visia_once(self):
+        from dataclasses import replace
+
+        from app.visia import HiddenVault
+
+        sent = []
+
+        def visia(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(201, json={"status": "created", "name": "luna-1.png", "caption": "A selfie",
+                                             "tags": ["luna socia"]})
+
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = replace(config(Path(folder)), visia_token="v" * 32, visia_url="http://visia")
+            gate = GateTests()
+            client = gate.owner(cfg, vault=HiddenVault(cfg, httpx.MockTransport(visia)))
+            cfg.images_dir.mkdir(parents=True)
+            (cfg.images_dir / "luna.png").write_bytes(png("pink"))
+            image = gate.store.add_image(1, "generated", "luna.png", "a selfie")
+            first = client.post(f"/api/images/{image}/visia-hidden")
+            again = client.post(f"/api/images/{image}/visia-hidden")
+            missing = client.post("/api/images/99/visia-hidden")
+            stranger = gate.client({"user_id": "u2", "name": "Guest"})
+            stranger.cookies.set("luna_sso", "token")
+            refused = stranger.post(f"/api/images/{image}/visia-hidden")
+        self.assertEqual((first.status_code, first.json()), (200, {"name": "luna-1.png", "status": "created"}))
+        # Kept once: asking again does not store a second copy.
+        self.assertEqual(again.json(), {"name": "luna-1.png", "status": "duplicate"})
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(str(sent[0].url), "http://visia/api/companion/hidden-images")
+        self.assertEqual(sent[0].headers["authorization"], "Bearer " + "v" * 32)
+        self.assertEqual(sent[0].headers["x-luna-user"], "owner")
+        body = json.loads(sent[0].content)
+        self.assertEqual(base64.b64decode(body["content_base64"]), png("pink"))
+        self.assertEqual(body["tags"], ["luna socia", "photo"])  # this test's picture has no girlfriend's chat
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(refused.status_code, 403)
+        row = {"id": 1, "role": "luna", "content": "", "created_at": datetime.now(timezone.utc), "image_id": image,
+               "image_visia_hidden": "luna-1.png"}
+        self.assertEqual(serialize(row)["visia_hidden"], "luna-1.png")
+
+    def test_keeping_a_picture_in_visia_says_why_it_failed(self):
+        from dataclasses import replace
+
+        from app.visia import HiddenVault
+
+        with tempfile.TemporaryDirectory() as folder:
+            off = config(Path(folder))
+            gate = GateTests()
+            client = gate.owner(off)
+            off.images_dir.mkdir(parents=True)
+            (off.images_dir / "p.jpg").write_bytes(png())
+            image = gate.store.add_image(1, "photo", "p.jpg")
+            no_token = client.post(f"/api/images/{image}/visia-hidden")
+            on = replace(off, visia_token="v" * 32)
+            down = HiddenVault(on, httpx.MockTransport(lambda request: httpx.Response(502, json={"error": "busy"})))
+            client = gate.owner(on, vault=down)
+            (on.images_dir).mkdir(parents=True, exist_ok=True)
+            (on.images_dir / "p.jpg").write_bytes(png())
+            image = gate.store.add_image(1, "photo", "p.jpg")
+            failed = client.post(f"/api/images/{image}/visia-hidden")
+        self.assertEqual(no_token.status_code, 502)
+        self.assertIn("LUNAVISIA_COMPANION_TOKEN", no_token.json()["error"])
+        self.assertEqual(failed.status_code, 502)
+        self.assertIn("busy", failed.json()["error"])
+        self.assertIsNone(gate.store.image(image).get("visia_hidden"))
+
     def test_a_download_is_named_for_who_sent_it_and_when(self):
         from app.web import download_name
         when = datetime(2026, 11, 11, 16, 15, tzinfo=timezone.utc)

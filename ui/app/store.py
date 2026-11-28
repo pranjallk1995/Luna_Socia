@@ -125,6 +125,8 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS remembered JSONB;
 -- The earlier message in the chat this one answers, quoted above it; a quoted message that is deleted leaves none.
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to BIGINT REFERENCES messages(id) ON DELETE SET NULL;
+-- The name a picture has among the owner's hidden images in Luna Visia, once saved there.
+ALTER TABLE images ADD COLUMN IF NOT EXISTS visia_hidden TEXT;
 -- Socia's sign-in to the owner's Luna apps: its OAuth client at Sentia's sign-on and the
 -- tokens the owner approved. One row; no refresh token means not connected.
 CREATE TABLE IF NOT EXISTS apps_connection (
@@ -207,7 +209,7 @@ def without_fact(text: str, about: str, fact: str) -> tuple[str, bool]:
 
 
 MESSAGE_COLUMNS = """m.id, m.chat_id, m.role, m.content, m.image_id, m.photo_note, m.reaction, m.apps, m.created_at, m.edited_at, m.remembered,
-                     i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file,
+                     i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file, i.visia_hidden AS image_visia_hidden,
                      m.reply_to, r.role AS reply_role, r.content AS reply_content, r.image_id AS reply_image_id,
                      r.photo_note AS reply_photo_note, ri.kind AS reply_image_kind, ri.prompt AS reply_image_prompt"""
 # A message with its picture, and the message it replies to with that one's picture.
@@ -527,6 +529,11 @@ class SociaStore:
                    FROM picture_references r WHERE r.companion_id = %s GROUP BY r.reference""",
                 (liked, companion_id)).fetchall()
         return {row["reference"]: {"uses": list(row["uses"]), "likes": row["likes"]} for row in rows}
+
+    def set_visia_hidden(self, image_id: int, name: str) -> None:
+        """Mark a picture as kept among the owner's hidden images in Luna Visia, under that name there."""
+        with self.connect() as db:
+            db.execute("UPDATE images SET visia_hidden = %s WHERE id = %s", (name, image_id))
 
     def image(self, image_id: int) -> dict[str, Any] | None:
         with self.connect() as db:

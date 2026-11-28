@@ -570,3 +570,11 @@ button, textarea, input, select { font: inherit; color: inherit; }
 }
 .sc-replying-cancel:hover { background: var(--lv-control-hover); color: var(--lv-text); }
 @media (pointer: coarse) { .sc-replying-cancel { width: 2.75rem; height: 2.75rem; } }
+/* The lock beside a picture's download button: keeps it among your hidden images in Luna Visia; a tick once kept. */
+.sc-picture-hide { position: absolute; top: 0.5rem; right: 2.9rem; width: 2rem; height: 2rem; background: rgb(0 0 0 / 0.55); color: #fff; }
+.sc-picture-hide:hover:not(:disabled) { background: rgb(0 0 0 / 0.75); color: #fff; }
+.sc-picture-hide.sc-busy { opacity: 0.6; cursor: progress; }
+.sc-picture-hide.sc-kept { color: #c4a3ff; cursor: default; }
+@media (pointer: coarse) {
+  .sc-picture-hide { width: 2.5rem; height: 2.5rem; right: 3.4rem; }
+}

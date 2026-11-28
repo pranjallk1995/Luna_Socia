@@ -115,6 +115,10 @@ class SociaConfig:
     # Shared with Luna Sentia (LUNASOCIA_API_TOKEN in both .env files), whose model monitor
     # asks GET /api/models about the voice models; blank lets only the owner's session ask.
     api_token: str = ""
+    # Luna Visia, where the owner can keep a chat picture among their hidden images; the token is
+    # LUNAVISIA_COMPANION_TOKEN, the same value as in Luna_Visia/.env. Blank: the button says so.
+    visia_url: str = "http://luna-visia-mcp:8000"
+    visia_token: str = ""
 
     @classmethod
     def from_env(cls) -> SociaConfig:
@@ -150,6 +154,8 @@ class SociaConfig:
             embed_model=setting("LUNASOCIA_EMBED_MODEL", cls.embed_model),
             data_dir=Path(setting("LUNASOCIA_DATA_DIR", "/data")),
             api_token=os.getenv("LUNASOCIA_API_TOKEN", "").strip(),
+            visia_url=setting("LUNAVISIA_API_URL", cls.visia_url).rstrip("/"),
+            visia_token=os.getenv("LUNAVISIA_COMPANION_TOKEN", "").strip(),
         )
 
     @property

@@ -231,6 +231,8 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "content": row["content"],
         "image_url": f"/api/images/{row['image_id']}" if row.get("image_id") else None,
         "image_kind": row.get("image_kind"),
+        # Its name among the owner's hidden images in Luna Visia, once kept there.
+        "visia_hidden": row.get("image_visia_hidden"),
         "reaction": row.get("reaction"),
         "apps": row.get("apps") or [],
         "created_at": row["created_at"].isoformat(),
