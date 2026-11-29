@@ -37,6 +37,13 @@ async function json(url, init) {
   return body;
 }
 
+// Enter sends on a computer (Shift+Enter starts a new line). On a phone or tablet, Enter starts a new line, as in
+// a phone's messenger, and the send button sends: a touch keyboard has no Shift+Enter.
+const TOUCH_KEYBOARD = window.matchMedia("(pointer: coarse) and (hover: none)");
+function entersSend(event) {
+  return event.key === "Enter" && !event.shiftKey && !event.isComposing && !TOUCH_KEYBOARD.matches;
+}
+
 function element(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
   node.append(...children.filter((child) => child !== null && child !== undefined));
@@ -884,7 +891,7 @@ function editMessage(message, item) {
   };
   box.addEventListener("input", fit);
   box.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); done(); }
+    if (entersSend(event)) { event.preventDefault(); done(); }
     if (event.key === "Escape") { event.preventDefault(); close(); }
   });
   save.addEventListener("click", done);
@@ -2050,7 +2057,7 @@ function wire() {
   $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
   text.addEventListener("input", () => { resize(); saveDraft(); });
   text.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); }
+    if (entersSend(event)) { event.preventDefault(); send(); }
     if (event.key === "Escape" && state.replyTo) { event.preventDefault(); clearReply(); }
   });
   $("replying-cancel").addEventListener("click", () => { clearReply(); text.focus(); });
