@@ -1250,6 +1250,21 @@ function handle(event, reply) {
       }
       reply.bubble.textContent += event.text;
       break;
+    case "kept":
+      // She saved pictures in Luna Visia, hidden unless you asked for your gallery: a hidden one's lock shows a tick,
+      // and a failure says why.
+      for (const kept of event.pictures) {
+        if (!kept.name) { handle({ type: "error", text: kept.error || "Luna Visia did not keep it." }, reply); continue; }
+        if (!kept.hidden) { setPresence(`saved in your Luna Visia gallery as ${kept.name}`); continue; }
+        list.querySelectorAll(`img.sc-picture[src="${kept.url}"]`).forEach((image) => {
+          const lock = image.closest(".sc-figure")?.querySelector(".sc-picture-hide");
+          const item = image.closest(".sc-message");
+          if (lock && !lock.classList.contains("sc-kept")) {
+            lock.replaceWith(keepHiddenButton({ id: item?.dataset.id, image_url: kept.url, visia_hidden: kept.name }));
+          }
+        });
+      }
+      break;
     case "reaction":
       // She reacted to what you just sent.
       showReaction(list.querySelector(`.sc-message[data-id="${event.message_id}"]`), event.reaction);

@@ -37,7 +37,7 @@ from app import model_usage
 from app.memory import ExportError, MemoryReader, parse_export
 from app.persona import CHOICES, DEFAULT_PERSONA, REACTIONS, STYLES, VOICE_IDS, VOICES, clean_persona, example
 from app.store import SociaStore
-from app.visia import HiddenVault, VisiaError
+from app.visia import HiddenVault, VisiaError, picture_name, picture_tags
 from app.voice import SAMPLE, Voice
 
 logger = logging.getLogger("socia")
@@ -448,9 +448,8 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
             return JSONResponse({"error": "no such image"}, 404)
         if row.get("visia_hidden"):
             return JSONResponse({"name": row["visia_hidden"], "status": "duplicate"})
-        tags = [row["companion_name"].casefold()] if row["kind"] == "generated" and row.get("companion_name") else ["photo"]
         try:
-            kept = await vault.keep(await asyncio.to_thread(path.read_bytes), download_name(row, ""), tags)
+            kept = await vault.keep(await asyncio.to_thread(path.read_bytes), picture_name(row), picture_tags(row))
         except VisiaError as error:
             return JSONResponse({"error": str(error)}, 502)
         await asyncio.to_thread(store.set_visia_hidden, row["id"], kept["name"])

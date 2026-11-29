@@ -19,6 +19,7 @@ from app.persona import DEFAULT_PERSONA
 from app.recall import Recall
 from app.remembering import Rememberer
 from app.store import SociaStore
+from app.visia import HiddenVault
 from app.voice import Voice
 from app.web import create_app
 
@@ -67,14 +68,15 @@ def main() -> None:
         threading.Thread(target=rememberer.preload, name="remember-preload", daemon=True).start()
         # Her memory read by topic, with the same embedding model.
         recall = Recall(store, rememberer.embedder, ollama.complete)
-    conversation = Conversation(config, store, ollama, images, apps, faces, rememberer, recall)
+    vault = HiddenVault(config)
+    conversation = Conversation(config, store, ollama, images, apps, faces, rememberer, recall, vault)
     reader = MemoryReader(store, ollama, conversation.turn, config.read_chats, rememberer)
     voice = Voice(config)
     # Off the GPU while a picture is drawn, and back after.
     images.gpu_sharers.append(voice)
     # Her voice loads and warms up beside the server starting, not on the first voice message.
     threading.Thread(target=voice.preload, name="voice-preload", daemon=True).start()
-    app = create_app(config, store, conversation, images, voice, reader=reader, apps=apps)
+    app = create_app(config, store, conversation, images, voice, reader=reader, apps=apps, vault=vault)
     uvicorn.run(app, host="0.0.0.0", port=SociaConfig.PORT, proxy_headers=True, forwarded_allow_ips="*",
                 log_level="info")
 

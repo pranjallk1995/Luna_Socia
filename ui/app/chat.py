@@ -26,6 +26,7 @@ from app.images import ImageService
 from app.ollama import LOOKS_PROMPT, Ollama
 from app.persona import REACTIONS, TOOLS, clean_persona, image_prompt, system_prompt
 from app.store import SociaStore
+from app.visia import VisiaError, picture_name, picture_tags
 
 logger = logging.getLogger("socia")
 # Photos are kept at most this size on their longer side; the image model uses about 1024.
@@ -112,6 +113,39 @@ def follows_picture_talk(rows: list[dict[str, Any]]) -> bool:
     last = next((row for row in reversed(before) if row["role"] != "user"
                  and ((row["content"] or "").strip() or row.get("image_id"))), None)
     return last is not None and (bool(last.get("image_id")) or bool(PICTURE_TALK.search(last["content"] or "")))
+
+
+# The owner asking her to save a picture in Luna Visia: "save this in visia", or "keep it hidden" beside a photo.
+KEEP_ASK = re.compile(r"\b(?:sav|keep|stor|put|add|mov)\w*\b.{0,40}\b(?:visia|hidden|vault)\b", re.IGNORECASE | re.DOTALL)
+
+
+def asks_to_keep(text: str, with_photo: bool = False) -> bool:
+    """Whether the owner's message asks her to save a picture in Luna Visia. Without Visia's name, "hidden" or "vault"
+    counts only beside a photo they sent, so "keep it hidden from mom" saves nothing."""
+    match = KEEP_ASK.search(text or "")
+    return bool(match and (with_photo or "visia" in match.group(0).casefold()))
+
+
+# The owner asking for their gallery instead of the hidden images: "in my gallery", "not hidden", "visible".
+GALLERY_ASK = re.compile(r"\b(?:gallery|visible|public|not\s+(?:in\s+)?hidden|unhidden|don'?t\s+hide)\b", re.IGNORECASE)
+
+
+def wants_gallery(text: str) -> bool:
+    """Whether the owner asked for a picture to go in their visible Visia gallery rather than among hidden images."""
+    return bool(GALLERY_ASK.search(text or ""))
+
+
+def kept_result(kept: list[dict[str, Any]]) -> str:
+    """What her save_picture call did, as she reads it: saved, or why not."""
+    saved = [item["name"] for item in kept if item.get("name")]
+    failed = [item["error"] for item in kept if item.get("error")]
+    where = "among their hidden images" if all(item.get("hidden", True) for item in kept if item.get("name")) else "in their gallery"
+    parts = []
+    if saved:
+        parts.append(f"Saved {where} in Luna Visia: {', '.join(saved)}.")
+    if failed:
+        parts.append(f"Not saved: {failed[0]}")
+    return " ".join(parts)
 
 
 def asks_for_picture(text: str, seeing: bool = False) -> bool:
@@ -526,8 +560,10 @@ def ago(count: int) -> str:
 class Conversation:
     def __init__(self, config: SociaConfig, store: SociaStore, ollama: Ollama, images: ImageService,
                  apps: LunaApps | None = None, faces: Faces | None = None, rememberer: Any = None,
-                 recall: Any = None) -> None:
+                 recall: Any = None, vault: Any = None) -> None:
         self.config = config
+        # Luna Visia (app/visia.py), where her save_picture tool keeps the chat's pictures, hidden by default.
+        self.vault = vault
         # Decides after each text turn what is worth remembering (app/remembering.py); None leaves it to her tool.
         self.rememberer = rememberer
         self.recall = recall
@@ -910,6 +946,9 @@ class Conversation:
         reaction = await self.react(calls, rows)
         if reaction:
             yield {"type": "reaction", **reaction}
+        kept = await self.save_pictures(companion, calls, rows)
+        if kept:
+            yield {"type": "kept", "pictures": kept}
         call = next((c for c in calls if (c.get("function") or {}).get("name") == "create_image"), None)
         if call is None:
             call = written_picture(text)
@@ -938,7 +977,7 @@ class Conversation:
                 reason = (f"it took longer than {SociaConfig.IMAGE_TIMEOUT_SECONDS / 60:.0f} minutes"
                           if isinstance(error, (TimeoutError, asyncio.TimeoutError)) else str(error) or type(error).__name__)
                 yield {"type": "error", "text": f"The picture did not come out: {reason}"}
-        if not text.strip() and (call or reaction or noted or dropped or remembered):
+        if not text.strip() and (call or reaction or noted or dropped or remembered or kept):
             # She only sent a picture, a reaction or a note; let her say something with it.
             used, results = [], []
             for note in noted:
@@ -950,6 +989,9 @@ class Conversation:
             if reaction:
                 used.append({"function": {"name": "react", "arguments": {"emoji": reaction["reaction"]}}})
                 results.append({"role": "tool", "content": "Your reaction is on their message."})
+            if kept:
+                used.append({"function": {"name": "save_picture", "arguments": {"pictures": len(kept)}}})
+                results.append({"role": "tool", "content": kept_result(kept)})
             if call:
                 used.append(call)
                 results.append({"role": "tool", "content": "The picture was sent." if image_id else "The camera failed."})
@@ -1051,6 +1093,53 @@ class Conversation:
                 await asyncio.to_thread(self.store.add_note, chat_id, note, SociaConfig.NOTES_CHARS)
                 noted.append(note)
         return noted
+
+    async def save_pictures(self, companion: dict[str, Any], calls: list[dict[str, Any]],
+                            rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Save the chat's latest pictures in Luna Visia when she called save_picture, or when the owner plainly asked
+        and she only said she would: among their hidden images, unless the owner asked for their gallery. Each picture
+        with its Visia name, whether it is hidden, or the error."""
+        call = next((c for c in calls if (c.get("function") or {}).get("name") == "save_picture"), None)
+        last = rows[-1] if rows and rows[-1]["role"] == "user" else None
+        if call is None and not (last and asks_to_keep(last["content"] or "", bool(last.get("image_id")))):
+            return []
+        arguments = (call or {}).get("function", {}).get("arguments") or {}
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+        try:
+            count = min(max(int(arguments.get("pictures") or 1), 1), SociaConfig.PHOTOS_SEEN)
+        except (TypeError, ValueError):
+            count = 1
+        # Hidden unless the owner's own words ask for the gallery: her say alone never makes a picture visible.
+        hidden = not (last and wants_gallery(last["content"] or ""))
+        pictures = [row for row in reversed(rows) if row.get("image_id")][:count]
+        if not pictures:
+            return [{"error": "There is no picture in this chat to save."}]
+        kept = []
+        for row in pictures:
+            url = f"/api/images/{row['image_id']}"
+            if hidden and row.get("image_visia_hidden"):
+                kept.append({"url": url, "name": row["image_visia_hidden"], "hidden": True})
+                continue
+            image = await asyncio.to_thread(self.store.image, row["image_id"])
+            path = self.config.images_dir / image["file"] if image else None
+            if self.vault is None or path is None or not path.exists():
+                kept.append({"url": url, "error": "That picture could not be saved here."})
+                continue
+            try:
+                answer = await self.vault.keep(await asyncio.to_thread(path.read_bytes), picture_name(image, companion["name"]),
+                                               picture_tags(image, companion["name"]), hidden)
+            except VisiaError as error:
+                kept.append({"url": url, "error": str(error)})
+                continue
+            if hidden:
+                await asyncio.to_thread(self.store.set_visia_hidden, row["image_id"], answer["name"])
+                row["image_visia_hidden"] = answer["name"]
+            kept.append({"url": url, "name": answer["name"], "hidden": hidden})
+        return kept
 
     async def react(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Her reaction on the owner's last message, if she called react with one she has; else None."""

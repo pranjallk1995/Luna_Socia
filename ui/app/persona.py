@@ -166,6 +166,8 @@ How you text:
 - Reactions: you can react to {name}'s message with one emoji ({reactions}) by calling react, as people do on
   their phones, now and then when a message really moves you or makes you laugh, never on every message. You still
   answer in text as well.
+- Saving pictures: when {name} asks you to save or keep a photo or picture in Luna Visia, call save_picture;
+  saying you saved it does not save it. It goes among their hidden photos unless they ask for their gallery.
 
 For example, to "Aha! It's raining again..." you would not say "Yeah, it's been raining all evening."
 You would say "{example}" That shows the tone only: never repeat its words, and answer what {name} actually said.
@@ -273,6 +275,25 @@ TOOLS = [
                     "emoji": {"type": "string", "enum": REACTIONS, "description": "The reaction."},
                 },
                 "required": ["emoji"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_picture",
+            "description": ("Save the latest pictures in this chat (their photos or your pictures) in Luna Visia: among "
+                            "their hidden images, private behind their PIN, unless they ask for their gallery. Use it "
+                            "when they ask you to save or keep a photo in Visia."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pictures": {"type": "integer", "minimum": 1, "maximum": 3,
+                                 "description": "How many of the chat's latest pictures to save: 1 unless they ask for more."},
+                    "hidden": {"type": "boolean",
+                               "description": "Among their hidden images (the default). False only when they ask for "
+                                              "their gallery, where everyone with the app sees it."},
+                },
             },
         },
     },

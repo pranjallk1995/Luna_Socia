@@ -331,6 +331,9 @@ class MemoryStore:
 
     def recent(self, chat_id, limit, before=None):
         rows = [m for m in self.messages if m["chat_id"] == chat_id and (before is None or m["id"] < before)]
+        for row in rows:
+            image = self.image(row["image_id"]) if row.get("image_id") else None
+            row["image_visia_hidden"] = image and image.get("visia_hidden")
         return rows[-limit:]
 
     def message(self, message_id):
@@ -638,11 +641,11 @@ class ConversationTests(unittest.TestCase):
         self.folder.cleanup()
 
     def run_turn(self, rounds, text="", photo=None, chat_id=None, her=None, completion=None, apps=None, faces=None,
-                 reply_to=None):
+                 reply_to=None, vault=None):
         seen: dict = {"name": completion} if completion else {}
         ollama_transport, images_transport = fake_services(rounds, seen)
         conversation = Conversation(self.config, self.store, Ollama(self.config, ollama_transport),
-                                    ImageService(self.config, images_transport), apps, faces)
+                                    ImageService(self.config, images_transport), apps, faces, vault=vault)
 
         async def collect():
             companion = self.store.companion((her or self.her)["id"])
@@ -891,6 +894,66 @@ class ConversationTests(unittest.TestCase):
         chat = streamed(seen)[0]
         self.assertFalse(chat["think"])
         self.assertEqual(chat["messages"][-1], {"role": "user", "content": "It's raining"})
+
+    def a_chat_with_a_photo(self):
+        chat = self.store.create_chat(self.her["id"])
+        self.config.images_dir.mkdir(parents=True, exist_ok=True)
+        (self.config.images_dir / "coffee.jpg").write_bytes(png("brown"))
+        image = self.store.add_image(chat["id"], "photo", "coffee.jpg")
+        self.store.add_message(chat["id"], "user", "Look, coffee and cake", image)
+        self.store.add_message(chat["id"], "luna", "Cute! ☕")
+        return chat, image
+
+    class Vault:
+        def __init__(self, fail=None):
+            self.kept, self.fail = [], fail
+
+        async def keep(self, data, name, tags, hidden=True):
+            from app.visia import VisiaError
+            if self.fail:
+                raise VisiaError(self.fail)
+            self.kept.append({"data": data, "name": name, "tags": tags, "hidden": hidden})
+            return {"status": "created", "name": f"{name}.png"}
+
+    def test_she_saves_a_picture_in_visia_hidden_by_default(self):
+        chat, image = self.a_chat_with_a_photo()
+        vault = self.Vault()
+        save = {"function": {"name": "save_picture", "arguments": {}}}
+        events, seen = self.run_turn([[{"content": "Saved it for us 🔒", "tool_calls": [save]}]], text="This one too please",
+                                     chat_id=chat["id"], vault=vault)
+        self.assertEqual(len(vault.kept), 1)
+        self.assertEqual((vault.kept[0]["data"], vault.kept[0]["hidden"], vault.kept[0]["tags"]), (png("brown"), True, ["photo"]))
+        kept = next(e for e in events if e["type"] == "kept")["pictures"]
+        self.assertEqual(kept, [{"url": f"/api/images/{image}", "name": vault.kept[0]["name"] + ".png", "hidden": True}])
+        self.assertEqual(self.store.image(image)["visia_hidden"], vault.kept[0]["name"] + ".png")
+        self.assertIn("save_picture", [tool["function"]["name"] for tool in streamed(seen)[0]["tools"]])
+        # Already among the hidden images: not sent to Visia again.
+        self.run_turn([[{"content": "Done ❤️", "tool_calls": [save]}]], text="save it again", chat_id=chat["id"], vault=vault)
+        self.assertEqual(len(vault.kept), 1)
+
+    def test_a_plain_ask_to_save_in_visia_saves_it_even_if_she_only_says_so(self):
+        # 29 November: "Ah... Lovly... Try saving this in visia... Can u?" got only "these moments deserve to be saved".
+        chat, image = self.a_chat_with_a_photo()
+        vault = self.Vault()
+        self.run_turn([[{"content": "Saved forever ❤️"}]], text="Ah... Lovly... Try saving this in visia... Can u?...",
+                      chat_id=chat["id"], vault=vault)
+        self.assertEqual([item["hidden"] for item in vault.kept], [True])
+        # The gallery only when the owner asks for it in their own words.
+        self.run_turn([[{"content": "Okay!"}]], text="now save it in visia, in my gallery not hidden",
+                      chat_id=chat["id"], vault=vault)
+        self.assertEqual([item["hidden"] for item in vault.kept], [True, False])
+        # "Hidden" with no photo and no Visia is not about saving a picture.
+        self.run_turn([[{"content": "My lips are sealed 🤐"}]], text="keep it hidden from mom", chat_id=chat["id"], vault=vault)
+        self.assertEqual(len(vault.kept), 2)
+
+    def test_a_picture_that_could_not_be_saved_says_why(self):
+        chat, _ = self.a_chat_with_a_photo()
+        save = {"function": {"name": "save_picture", "arguments": {"pictures": 9}}}
+        events, seen = self.run_turn([[{"content": "", "tool_calls": [save]}], [{"content": "Hmm, Visia is down 😕"}]],
+                                     text="save it in visia", chat_id=chat["id"], vault=self.Vault(fail="Luna Visia could not be reached"))
+        kept = next(e for e in events if e["type"] == "kept")["pictures"]
+        self.assertEqual(kept[0]["error"], "Luna Visia could not be reached")
+        self.assertIn("Not saved: Luna Visia could not be reached", streamed(seen)[1]["messages"][-1]["content"])
 
     def test_she_reacts_to_what_was_sent_and_still_answers(self):
         react = {"function": {"name": "react", "arguments": {"emoji": "❤"}}}
