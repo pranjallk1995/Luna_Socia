@@ -247,6 +247,19 @@ read aloud, and any picture downloaded. The pencil beside your message changes i
 "edited"; she reads the new words from her next reply on. The × beside a fact under
 "Remembered:" takes it out of her memory or bio.
 
+**Reply** to any message, hers or yours: the arrow under it, or pull it to the right on a phone.
+It shows above the message box with its words and picture (× or Esc drops it), then above your
+message as a quote. Tap the quote to go back to that message, which lights up, with earlier
+messages loaded if it is far back. She reads what you replied to, and what its photo or picture
+showed, before your words.
+
+The **lock** beside a picture's download button keeps it among your hidden images in
+[Luna Visia](https://github.com/pranjallk1995/Luna_Visia), behind your hidden-items PIN: never in
+the gallery, its searches, or any app's tools. It is tagged `luna socia` and her name (or
+`photo`), and the lock shows a tick once it is kept. Visia's route for this only takes pictures in,
+so Socia can never read your hidden images back. It needs Luna Visia 2.1.0 or later and
+`LUNAVISIA_COMPANION_TOKEN` in `.env`, the same value as in `Luna_Visia/.env`.
+
 When your computer has more than one speaker, choose the one her voice plays on under
 "Speaker" in the chat's settings (Chrome and Edge; other browsers use the default). The browser
 names its speakers once Socia may use the microphone, so "Find speakers" asks for it first. The
@@ -373,6 +386,7 @@ erDiagram
         text prompt
         timestamptz created_at
         int8 chat_id FK
+        text visia_hidden
     }
     memory_lines {
         int8 companion_id PK, FK
@@ -406,6 +420,7 @@ erDiagram
         jsonb apps
         timestamptz edited_at
         jsonb remembered
+        int8 reply_to FK
     }
     owner_profile {
         bool singleton PK
@@ -422,6 +437,7 @@ erDiagram
     chats ||--o{ images : "chat_id"
     chats ||--o{ messages : "chat_id"
     images ||--o{ messages : "image_id"
+    messages |o--o{ messages : "reply_to"
     companions ||--o{ memory_lines : "companion_id"
     images ||--o{ picture_references : "image_id"
     companions ||--o{ picture_references : "companion_id"
