@@ -949,9 +949,6 @@ class Conversation:
         reaction = await self.react(calls, rows)
         if reaction:
             yield {"type": "reaction", **reaction}
-        kept = await self.save_pictures(companion, calls, rows)
-        if kept:
-            yield {"type": "kept", "pictures": kept}
         call = next((c for c in calls if (c.get("function") or {}).get("name") == "create_image"), None)
         if call is None:
             call = written_picture(text)
@@ -967,19 +964,26 @@ class Conversation:
             # picture talk counts, once she was asked: "Clicked! Here's your photo!" (23 November) matched no
             # promise phrase, and the check below answers NONE when her words send nothing.
             call = await self.promised_picture(companion["name"], name, rows, text)
+        fresh: list[int] | None = None  # The picture taken this turn, once she tried to take one.
         if call:
             arguments = call["function"].get("arguments") or {}
             if isinstance(arguments, str):
                 arguments = json.loads(arguments or "{}")
             yield {"type": "image_started"}
+            fresh = []
             try:
                 image_id = await self.picture(companion["id"], chat_id, arguments)
+                fresh.append(image_id)
                 yield {"type": "image", "url": f"/api/images/{image_id}"}
             except Exception as error:  # noqa: BLE001 - shown in the chat
                 logger.exception("Image failed")
                 reason = (f"it took longer than {SociaConfig.IMAGE_TIMEOUT_SECONDS / 60:.0f} minutes"
                           if isinstance(error, (TimeoutError, asyncio.TimeoutError)) else str(error) or type(error).__name__)
                 yield {"type": "error", "text": f"The picture did not come out: {reason}"}
+        # After the picture: "take a selfie and save it in Visia" saves the new one, and nothing older if it failed.
+        kept = await self.save_pictures(companion, calls, rows, fresh)
+        if kept:
+            yield {"type": "kept", "pictures": kept}
         if not text.strip() and (call or reaction or noted or dropped or remembered or kept):
             # She only sent a picture, a reaction or a note; let her say something with it.
             used, results = [], []
@@ -1098,10 +1102,11 @@ class Conversation:
         return noted
 
     async def save_pictures(self, companion: dict[str, Any], calls: list[dict[str, Any]],
-                            rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                            rows: list[dict[str, Any]], fresh: list[int] | None = None) -> list[dict[str, Any]]:
         """Save the chat's latest pictures in Luna Visia when she called save_picture, or when the owner plainly asked
         and she only said she would: among their hidden images, unless the owner asked for their gallery. Each picture
-        with its Visia name, whether it is hidden, or the error."""
+        with its Visia name, whether it is hidden, or the error. ``fresh`` is the picture she took this turn, when she
+        tried to take one: then that is what is saved, and nothing older if it did not come out."""
         call = next((c for c in calls if (c.get("function") or {}).get("name") == "save_picture"), None)
         last = rows[-1] if rows and rows[-1]["role"] == "user" else None
         if call is None and not (last and asks_to_keep(last["content"] or "", bool(last.get("image_id")))):
@@ -1118,7 +1123,12 @@ class Conversation:
             count = 1
         # Hidden unless the owner's own words ask for the gallery: her say alone never makes a picture visible.
         hidden = not (last and wants_gallery(last["content"] or ""))
-        pictures = [row for row in reversed(rows) if row.get("image_id")][:count]
+        if fresh is not None:
+            pictures = [{"image_id": image_id} for image_id in fresh]
+            if not pictures:
+                return [{"error": "The picture did not come out, so there was nothing new to save."}]
+        else:
+            pictures = [row for row in reversed(rows) if row.get("image_id")][:count]
         if not pictures:
             return [{"error": "There is no picture in this chat to save."}]
         kept = []

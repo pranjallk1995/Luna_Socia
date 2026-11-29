@@ -948,6 +948,42 @@ class ConversationTests(unittest.TestCase):
         self.run_turn([[{"content": "My lips are sealed 🤐"}]], text="keep it hidden from mom", chat_id=chat["id"], vault=vault)
         self.assertEqual(len(vault.kept), 2)
 
+    def test_a_picture_she_takes_and_saves_in_one_turn_is_the_new_one(self):
+        chat, old = self.a_chat_with_a_photo()
+        vault = self.Vault()
+        take = {"function": {"name": "create_image", "arguments": {"description": "Me at a cafe", "include_luna": True}}}
+        save = {"function": {"name": "save_picture", "arguments": {}}}
+        events, _ = self.run_turn([[{"content": "Here, and saved 😘", "tool_calls": [take, save]}]],
+                                  text="send me a selfie and save it in visia", chat_id=chat["id"], vault=vault)
+        new = next(e for e in events if e["type"] == "image")["url"]
+        kept = next(e for e in events if e["type"] == "kept")["pictures"]
+        self.assertEqual([item["url"] for item in kept], [new])
+        self.assertNotEqual(new, f"/api/images/{old}")
+        self.assertEqual((vault.kept[0]["data"], vault.kept[0]["tags"]), (png("blue"), ["luna"]))
+        # She only takes it: the plain ask still saves the new picture, never the old photo.
+        events, _ = self.run_turn([[{"content": "Here 😘", "tool_calls": [take]}]],
+                                  text="click a pic and save it in visia", chat_id=chat["id"], vault=vault)
+        new = next(e for e in events if e["type"] == "image")["url"]
+        self.assertEqual([item["url"] for item in next(e for e in events if e["type"] == "kept")["pictures"]], [new])
+        self.assertEqual(len(vault.kept), 2)
+        self.assertIsNone(self.store.image(old).get("visia_hidden"))
+
+    def test_a_picture_that_did_not_come_out_saves_nothing_older(self):
+        chat, old = self.a_chat_with_a_photo()
+        vault = self.Vault()
+        take = {"function": {"name": "create_image", "arguments": {"description": "Me", "include_luna": True}}}
+        save = {"function": {"name": "save_picture", "arguments": {}}}
+
+        async def broken(*args, **kwargs):
+            raise RuntimeError("the GPU is busy")
+
+        with mock.patch.object(Conversation, "picture", broken):
+            events, _ = self.run_turn([[{"content": "Here 😘", "tool_calls": [take, save]}]],
+                                      text="send a selfie and save it in visia", chat_id=chat["id"], vault=vault)
+        self.assertEqual(vault.kept, [])
+        kept = next(e for e in events if e["type"] == "kept")["pictures"]
+        self.assertIn("did not come out", kept[0]["error"])
+
     def test_a_picture_that_could_not_be_saved_says_why(self):
         chat, _ = self.a_chat_with_a_photo()
         save = {"function": {"name": "save_picture", "arguments": {"pictures": 9}}}
