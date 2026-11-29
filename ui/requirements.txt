@@ -5,6 +5,8 @@ httpx==0.28.1
 mcp==1.30.0
 python-multipart==0.0.33
 psycopg[binary]==3.2.10
+# Reading the PDFs the owner sends (app/documents.py); the version Luna Lexia uses.
+pypdfium2==5.14.0
 pillow==12.1.0
 faster-whisper==1.2.1
 kokoro-onnx==0.6.1

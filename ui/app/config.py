@@ -119,6 +119,10 @@ class SociaConfig:
     # LUNAVISIA_COMPANION_TOKEN, the same value as in Luna_Visia/.env. Blank: the button says so.
     visia_url: str = "http://luna-visia-mcp:8000"
     visia_token: str = ""
+    # Luna Lexia, where she keeps the documents the owner sends, among their hidden documents by default; the token
+    # is LUNALEXIA_COMPANION_TOKEN, the same value as in Luna_Lexia/.env. Blank: saving says so.
+    lexia_url: str = "http://luna-lexia-mcp:8000"
+    lexia_token: str = ""
 
     @classmethod
     def from_env(cls) -> SociaConfig:
@@ -156,6 +160,8 @@ class SociaConfig:
             api_token=os.getenv("LUNASOCIA_API_TOKEN", "").strip(),
             visia_url=setting("LUNAVISIA_API_URL", cls.visia_url).rstrip("/"),
             visia_token=os.getenv("LUNAVISIA_COMPANION_TOKEN", "").strip(),
+            lexia_url=setting("LUNALEXIA_API_URL", cls.lexia_url).rstrip("/"),
+            lexia_token=os.getenv("LUNALEXIA_COMPANION_TOKEN", "").strip(),
         )
 
     @property

@@ -169,6 +169,9 @@ How you text:
 - Saving pictures: when {name} asks you to save or keep a photo or picture in Luna Visia, call save_picture;
   saying you saved it does not save it. It goes among their hidden photos unless they ask for their gallery.
   Asked for a new picture saved there too, call create_image and save_picture together: the new one is saved.
+- Documents: you read the documents {name} sends (PDFs) from the note beside them. When they ask you to save one,
+  or a photo of a bill or an ID, in Luna Lexia, call save_document; it goes among their hidden documents unless they
+  ask for their library.
 
 For example, to "Aha! It's raining again..." you would not say "Yeah, it's been raining all evening."
 You would say "{example}" That shows the tone only: never repeat its words, and answer what {name} actually said.
@@ -276,6 +279,25 @@ TOOLS = [
                     "emoji": {"type": "string", "enum": REACTIONS, "description": "The reaction."},
                 },
                 "required": ["emoji"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_document",
+            "description": ("Save the documents they sent last (PDFs, or photos of a bill, a report or an ID) in Luna "
+                            "Lexia, which reads and files them: among their hidden documents, unless they ask for their "
+                            "library. Use it when they ask you to save or keep something in Lexia."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "documents": {"type": "integer", "minimum": 1, "maximum": 3,
+                                  "description": "How many of their latest documents to save: 1 unless they ask for more."},
+                    "hidden": {"type": "boolean",
+                               "description": "Among their hidden documents (the default). False only when they ask for "
+                                              "their library."},
+                },
             },
         },
     },

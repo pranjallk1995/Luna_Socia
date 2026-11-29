@@ -635,6 +635,7 @@ function messageElement(message) {
   element.className = `sc-message sc-${message.role}`;
   if (message.id) element.dataset.id = message.id;
   if (message.reply_to) element.append(quoteElement(message.reply_to));
+  if (message.document) element.append(documentCard(message.document));
   if (message.image_url) {
     // The picture with its download button in the corner; saved with the date in its name.
     const figure = document.createElement("div");
@@ -910,6 +911,60 @@ async function deleteMessage(id, element) {
   if (day?.classList.contains("sc-day") && (!day.nextElementSibling || day.nextElementSibling.classList.contains("sc-day"))) {
     day.remove();
   }
+}
+
+// Documents (PDFs): sent from the photo button or pasted; a card in the chat that opens it, and a lock that keeps it
+// among your hidden documents in Luna Lexia (a tick once kept). She reads its text.
+const isPdf = (file) => file.type === "application/pdf" || /\.pdf$/i.test(file.name || "");
+
+function documentIcon() {
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("width", "22");
+  icon.setAttribute("height", "22");
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" fill="none" stroke="currentColor" stroke-width="2"/>'
+    + '<path d="M14 3v5h5M9 13h6M9 17h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>';
+  return icon;
+}
+
+function documentCard(doc) {
+  const pages = doc.pages ? `${doc.pages} page${doc.pages === 1 ? "" : "s"}` : "PDF";
+  const open = element("a", { className: "sc-doc-open", href: doc.url, target: "_blank", rel: "noopener" },
+    documentIcon(), element("span", { className: "sc-doc-text" },
+      element("strong", { textContent: doc.title || "Document" }), element("small", { textContent: pages })));
+  open.title = `Open ${doc.title || "the document"}`;
+  return element("div", { className: "sc-doc" }, open, keepDocumentButton(doc));
+}
+
+function keepDocumentButton(doc) {
+  const kept = (name) => {
+    const done = metaAction("button", "hidden", `In your hidden documents in Luna Lexia, as ${name}`);
+    done.classList.add("sc-doc-keep", "sc-kept");
+    done.disabled = true;
+    return done;
+  };
+  if (doc.lexia_hidden) return kept(doc.lexia_hidden);
+  const button = metaAction("button", "hide", "Keep in your hidden documents in Luna Lexia");
+  button.classList.add("sc-doc-keep");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.classList.add("sc-busy");
+    setPresence("Lexia is reading it…", true);
+    const reply = await fetch(`/api/documents/${doc.id}/lexia-hidden`, { method: "POST" }).catch(() => null);
+    const body = (await reply?.json().catch(() => null)) || {};
+    setPresence("online");
+    if (!reply?.ok) {
+      button.disabled = false;
+      button.classList.remove("sc-busy");
+      alert(body.error || "Luna Lexia did not keep it.");
+      return;
+    }
+    doc.lexia_hidden = body.name;
+    button.replaceWith(kept(body.name));
+    setPresence(body.status === "duplicate" ? "already in your hidden documents" : "kept in your hidden documents");
+  });
+  return button;
 }
 
 // The lock on a picture keeps it among your hidden images in Luna Visia, behind your hidden-items PIN: never in the
@@ -1250,6 +1305,20 @@ function handle(event, reply) {
       }
       reply.bubble.textContent += event.text;
       break;
+    case "filed":
+      // She saved documents in Luna Lexia, hidden unless you asked for your library: a document's lock ticks.
+      for (const filed of event.documents) {
+        if (!filed.name) { handle({ type: "error", text: filed.error || "Luna Lexia did not keep it." }, reply); continue; }
+        if (!filed.hidden) { setPresence(`saved in your Luna Lexia library as ${filed.name}`); continue; }
+        const id = filed.url.split("/").pop();
+        if (filed.url.startsWith("/api/documents/")) {
+          list.querySelectorAll(`.sc-doc-open[href="${filed.url}"]`).forEach((open) => {
+            const lock = open.parentElement.querySelector(".sc-doc-keep");
+            if (lock && !lock.classList.contains("sc-kept")) lock.replaceWith(keepDocumentButton({ id, lexia_hidden: filed.name }));
+          });
+        }
+      }
+      break;
     case "kept":
       // She saved pictures in Luna Visia, hidden unless you asked for your gallery: a hidden one's lock shows a tick,
       // and a failure says why.
@@ -1315,7 +1384,7 @@ async function send(words) {
   if (replying && state.chat) form.append("reply_to", replying.id);
   form.append("timezone", Intl.DateTimeFormat().resolvedOptions().timeZone || "");
   const photos = [...state.photos];
-  photos.forEach((photo) => form.append("photo", photo));
+  photos.forEach((file) => form.append(isPdf(file) ? "document" : "photo", file, file.name));
   const draft = draftKey();
   text.value = "";
   resize();
@@ -1427,7 +1496,7 @@ function postStream(url, form, onUpload, onText) {
 
 // Your photo in the chat while it uploads: a bar and how far it has got, then "saving" until the server has it.
 function pendingPhoto(files, words) {
-  const urls = files.map((file) => URL.createObjectURL(file));
+  const urls = files.map((file) => (isPdf(file) ? null : URL.createObjectURL(file)));
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const bar = element("i");
   const label = element("span", { textContent: "Uploading…" });
@@ -1436,7 +1505,9 @@ function pendingPhoto(files, words) {
   upload.setAttribute("aria-valuemin", "0");
   upload.setAttribute("aria-valuemax", "100");
   const figure = element("div", { className: "sc-figure" },
-    ...urls.map((url) => element("img", { className: "sc-picture", src: url, alt: "Your photo, sending" })), upload);
+    ...files.map((file, i) => (urls[i]
+      ? element("img", { className: "sc-picture", src: urls[i], alt: "Your photo, sending" })
+      : element("span", { className: "sc-attachment-doc" }, documentIcon(), element("span", { textContent: file.name })))), upload);
   const node = element("div", { className: "sc-message sc-user sc-pending" }, figure,
     words ? element("div", { className: "sc-bubble-row" }, element("div", { className: "sc-bubble", textContent: words })) : null);
   list.append(node);
@@ -1449,7 +1520,7 @@ function pendingPhoto(files, words) {
     label.textContent = percent < 100 ? `Uploading ${percent}% of ${size(total)}` : "Saving…";
   };
   const remove = node.remove.bind(node);
-  node.remove = () => { urls.forEach((url) => URL.revokeObjectURL(url)); remove(); };
+  node.remove = () => { urls.forEach((url) => url && URL.revokeObjectURL(url)); remove(); };
   return node;
 }
 
@@ -1626,10 +1697,12 @@ function drawPhotos() {
   [...box.querySelectorAll("img")].forEach((image) => URL.revokeObjectURL(image.src));
   box.replaceChildren(...state.photos.map((file, index) => {
     const remove = element("button", { type: "button", textContent: "×" });
-    remove.setAttribute("aria-label", "Remove this photo");
+    remove.setAttribute("aria-label", isPdf(file) ? `Remove ${file.name}` : "Remove this photo");
     remove.addEventListener("click", () => { state.photos.splice(index, 1); drawPhotos(); });
-    return element("div", { className: "sc-attachment" },
-      element("img", { src: URL.createObjectURL(file), alt: "Photo to send" }), remove);
+    const shown = isPdf(file)
+      ? element("span", { className: "sc-attachment-doc", title: file.name }, documentIcon(), element("span", { textContent: file.name }))
+      : element("img", { src: URL.createObjectURL(file), alt: "Photo to send" });
+    return element("div", { className: `sc-attachment${isPdf(file) ? " sc-attachment-pdf" : ""}` }, shown, remove);
   }));
   box.hidden = !state.photos.length;
 }
@@ -1637,7 +1710,7 @@ function drawPhotos() {
 function addPhotos(files) {
   const room = PHOTOS_AT_ONCE - state.photos.length;
   state.photos.push(...files.slice(0, Math.max(room, 0)));
-  if (files.length > room) setPresence(`${PHOTOS_AT_ONCE} photos at most at once`);
+  if (files.length > room) setPresence(`${PHOTOS_AT_ONCE} photos or documents at most at once`);
   drawPhotos();
 }
 
@@ -1993,7 +2066,7 @@ function wire() {
   document.addEventListener("paste", (event) => {
     if ($("chat").hidden || document.querySelector("dialog[open]")) return;
     const pictures = [...(event.clipboardData?.items ?? [])]
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .filter((item) => item.kind === "file" && (item.type.startsWith("image/") || item.type === "application/pdf"))
       .map((item) => item.getAsFile())
       .filter(Boolean)
       // Every clipboard picture is called image.png: give each its own name.

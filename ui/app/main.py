@@ -11,6 +11,7 @@ import uvicorn
 from app.apps import LunaApps
 from app.chat import Conversation
 from app.config import SociaConfig
+from app.documents import Lexia
 from app.faces import Faces
 from app.images import ImageService
 from app.memory import MemoryReader
@@ -69,14 +70,15 @@ def main() -> None:
         # Her memory read by topic, with the same embedding model.
         recall = Recall(store, rememberer.embedder, ollama.complete)
     vault = HiddenVault(config)
-    conversation = Conversation(config, store, ollama, images, apps, faces, rememberer, recall, vault)
+    lexia = Lexia(config)
+    conversation = Conversation(config, store, ollama, images, apps, faces, rememberer, recall, vault, lexia)
     reader = MemoryReader(store, ollama, conversation.turn, config.read_chats, rememberer)
     voice = Voice(config)
     # Off the GPU while a picture is drawn, and back after.
     images.gpu_sharers.append(voice)
     # Her voice loads and warms up beside the server starting, not on the first voice message.
     threading.Thread(target=voice.preload, name="voice-preload", daemon=True).start()
-    app = create_app(config, store, conversation, images, voice, reader=reader, apps=apps, vault=vault)
+    app = create_app(config, store, conversation, images, voice, reader=reader, apps=apps, vault=vault, lexia=lexia)
     uvicorn.run(app, host="0.0.0.0", port=SociaConfig.PORT, proxy_headers=True, forwarded_allow_ips="*",
                 log_level="info")
 

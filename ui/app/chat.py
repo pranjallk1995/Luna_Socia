@@ -26,6 +26,7 @@ from app.images import ImageService
 from app.ollama import LOOKS_PROMPT, Ollama
 from app.persona import REACTIONS, TOOLS, clean_persona, image_prompt, system_prompt
 from app.store import SociaStore
+from app.documents import LexiaError, clean_title, document_note, read_pdf
 from app.visia import VisiaError, picture_name, picture_tags
 
 logger = logging.getLogger("socia")
@@ -127,12 +128,45 @@ def asks_to_keep(text: str, with_photo: bool = False) -> bool:
 
 
 # The owner asking for their gallery instead of the hidden images: "in my gallery", "not hidden", "visible".
-GALLERY_ASK = re.compile(r"\b(?:gallery|visible|public|not\s+(?:in\s+)?hidden|unhidden|don'?t\s+hide)\b", re.IGNORECASE)
+GALLERY_ASK = re.compile(r"\b(?:gallery|library|visible|public|not\s+(?:in\s+)?hidden|unhidden|don'?t\s+hide)\b",
+                         re.IGNORECASE)
 
 
 def wants_gallery(text: str) -> bool:
     """Whether the owner asked for a picture to go in their visible Visia gallery rather than among hidden images."""
     return bool(GALLERY_ASK.search(text or ""))
+
+
+# The owner asking her to save a document in Luna Lexia: "save this in lexia", "put the bill in Lexia".
+FILE_ASK = re.compile(r"\b(?:sav|keep|stor|put|add|upload|mov|file)\w*\b.{0,40}\blexia\b", re.IGNORECASE | re.DOTALL)
+
+
+def asks_to_file(text: str) -> bool:
+    """Whether the owner's message asks her to save a document (or a photo of one) in Luna Lexia."""
+    return bool(FILE_ASK.search(text or ""))
+
+
+def wants_documents_saved(calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> bool:
+    """Whether this turn saves documents in Lexia: she called save_document, or the owner plainly asked."""
+    if any((c.get("function") or {}).get("name") == "save_document" for c in calls):
+        return True
+    return bool(rows and rows[-1]["role"] == "user" and asks_to_file(rows[-1]["content"] or ""))
+
+
+def filed_result(filed: list[dict[str, Any]]) -> str:
+    """What her save_document call did, as she reads it."""
+    saved = [item["name"] for item in filed if item.get("name") and not item.get("already")]
+    already = [item["name"] for item in filed if item.get("already")]
+    failed = [item["error"] for item in filed if item.get("error")]
+    where = "among their hidden documents" if all(item.get("hidden", True) for item in filed if item.get("name")) else "in their library"
+    parts = []
+    if saved:
+        parts.append(f"Saved {where} in Luna Lexia: {', '.join(saved)}. Lexia has read it.")
+    if already:
+        parts.append(f"Already in Lexia, not saved again: {', '.join(already)}.")
+    if failed:
+        parts.append(f"Not saved: {failed[0]}")
+    return " ".join(parts)
 
 
 def kept_result(kept: list[dict[str, Any]]) -> str:
@@ -268,8 +302,12 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "content": row["content"],
         "image_url": f"/api/images/{row['image_id']}" if row.get("image_id") else None,
         "image_kind": row.get("image_kind"),
-        # Its name among the owner's hidden images in Luna Visia, once kept there.
+        # Its name among the owner's hidden images in Luna Visia, once kept there; and in Lexia, for a photo of a document.
         "visia_hidden": row.get("image_visia_hidden"),
+        "lexia_hidden": row.get("image_lexia_hidden"),
+        "document": ({"id": row["document_id"], "url": f"/api/documents/{row['document_id']}",
+                      "title": row.get("document_title"), "pages": row.get("document_pages"),
+                      "lexia_hidden": row.get("document_lexia_hidden")} if row.get("document_id") else None),
         "reaction": row.get("reaction"),
         "apps": row.get("apps") or [],
         "created_at": row["created_at"].isoformat(),
@@ -424,6 +462,10 @@ def model_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if row["role"] == "user":
             if row.get("photo_note"):
                 content = f"{content}\n[Photo: {row['photo_note']}]".strip()
+            if row.get("document_id"):
+                note = document_note(row.get("document_title") or "document.pdf", row.get("document_pages"),
+                                     row.get("document_text") or "")
+                content = f"{content}\n{note}".strip()
             content = "\n".join(part for part in [*reacted, reply_note(row), content] if part).strip()
             reacted = []
             messages.append({"role": "user", "content": content})
@@ -563,8 +605,10 @@ def ago(count: int) -> str:
 class Conversation:
     def __init__(self, config: SociaConfig, store: SociaStore, ollama: Ollama, images: ImageService,
                  apps: LunaApps | None = None, faces: Faces | None = None, rememberer: Any = None,
-                 recall: Any = None, vault: Any = None) -> None:
+                 recall: Any = None, vault: Any = None, lexia: Any = None) -> None:
         self.config = config
+        # Luna Lexia (app/documents.py), where her save_document tool keeps what the owner sends, hidden by default.
+        self.lexia = lexia
         # Luna Visia (app/visia.py), where her save_picture tool keeps the chat's pictures, hidden by default.
         self.vault = vault
         # Decides after each text turn what is worth remembering (app/remembering.py); None leaves it to her tool.
@@ -592,32 +636,43 @@ class Conversation:
 
     async def send(self, companion: dict[str, Any], chat_id: int | None, text: str,
                    photo: bytes | list[bytes] | None, name: str, timezone: str | None,
-                   reply_to: int | None = None) -> AsyncIterator[dict[str, Any]]:
+                   reply_to: int | None = None,
+                   documents: list[tuple[str, bytes]] | None = None) -> AsyncIterator[dict[str, Any]]:
         """Store what was sent, then stream her answer as events for the page.
 
         Several photos (up to PHOTOS_SEEN, as many as she sees at once) are a message each, the text with
         the last, and she answers them together. ``reply_to`` is an earlier message of the chat that the
-        words (the last message) answer, quoted above them. Without a chat, a new one with her is started and named
-        after this message.
+        words (the last message) answer, quoted above them. ``documents`` are PDFs as (file name, bytes), a message
+        each after the photos, the words with the last; she reads their text. Without a chat, a new one with her is
+        started and named after this message.
         """
         photos = [p for p in (photo if isinstance(photo, list) else [photo]) if p][:SociaConfig.PHOTOS_SEEN]
+        documents = [(title, data) for title, data in (documents or []) if data][:SociaConfig.PHOTOS_SEEN]
         async with self.turn:
             if chat_id is None:
                 chat = await asyncio.to_thread(self.store.create_chat, companion["id"])
                 chat_id = chat["id"]
-            await asyncio.to_thread(self.store.title_chat, chat_id, chat_title(text, bool(photos)))
+            await asyncio.to_thread(self.store.title_chat, chat_id, chat_title(text, bool(photos or documents)))
             chat = await asyncio.to_thread(self.store.chat, chat_id)
             yield {"type": "chat", "chat": serialize_chat(chat)}
             sent_photos = []
             for index, data in enumerate(photos):
                 data = await asyncio.to_thread(normalized_photo, data)
                 image_id = await asyncio.to_thread(self.store.add_image, chat_id, "photo", self.save_file(data, ".jpg"))
-                last = index == len(photos) - 1
+                last = index == len(photos) - 1 and not documents
                 sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", image_id,
                                                reply_to=reply_to if last else None)
                 sent_photos.append((sent, data))
                 yield {"type": "user", "message": serialize(sent)}
-            if not photos:
+            for index, (title, data) in enumerate(documents):
+                pages, words = await asyncio.to_thread(read_pdf, data)
+                document_id = await asyncio.to_thread(self.store.add_document, chat_id, self.save_file(data, ".pdf"),
+                                                      clean_title(title), pages or None, words)
+                last = index == len(documents) - 1
+                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", None,
+                                               reply_to=reply_to if last else None, document_id=document_id)
+                yield {"type": "user", "message": serialize(sent)}
+            if not photos and not documents:
                 sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text, None, reply_to=reply_to)
                 yield {"type": "user", "message": serialize(sent)}
             if photos:
@@ -984,6 +1039,11 @@ class Conversation:
         kept = await self.save_pictures(companion, calls, rows, fresh)
         if kept:
             yield {"type": "kept", "pictures": kept}
+        if wants_documents_saved(calls, rows):
+            yield {"type": "status", "text": "Saving it in Luna Lexia"}
+            filed = await self.save_documents(calls, rows)
+            yield {"type": "filed", "documents": filed}
+            kept = [*kept, *filed]
         if not text.strip() and (call or reaction or noted or dropped or remembered or kept):
             # She only sent a picture, a reaction or a note; let her say something with it.
             used, results = [], []
@@ -996,9 +1056,14 @@ class Conversation:
             if reaction:
                 used.append({"function": {"name": "react", "arguments": {"emoji": reaction["reaction"]}}})
                 results.append({"role": "tool", "content": "Your reaction is on their message."})
-            if kept:
-                used.append({"function": {"name": "save_picture", "arguments": {"pictures": len(kept)}}})
-                results.append({"role": "tool", "content": kept_result(kept)})
+            pictures = [item for item in kept if not item.get("document")]
+            documents = [item for item in kept if item.get("document")]
+            if pictures:
+                used.append({"function": {"name": "save_picture", "arguments": {"pictures": len(pictures)}}})
+                results.append({"role": "tool", "content": kept_result(pictures)})
+            if documents:
+                used.append({"function": {"name": "save_document", "arguments": {"documents": len(documents)}}})
+                results.append({"role": "tool", "content": filed_result(documents)})
             if call:
                 used.append(call)
                 results.append({"role": "tool", "content": "The picture was sent." if image_id else "The camera failed."})
@@ -1154,6 +1219,56 @@ class Conversation:
             kept.append({"url": url, "name": answer["name"], "hidden": hidden,
                          **({"already": True} if answer.get("status") == "duplicate" else {})})
         return kept
+
+    async def save_documents(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Save the documents (or photos of documents) the owner sent last in Luna Lexia: among their hidden
+        documents, unless their own words ask for their library. Each with its Lexia name, or the error."""
+        call = next((c for c in calls if (c.get("function") or {}).get("name") == "save_document"), None)
+        arguments = (call or {}).get("function", {}).get("arguments") or {}
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+        try:
+            count = min(max(int(arguments.get("documents") or 1), 1), SociaConfig.PHOTOS_SEEN)
+        except (TypeError, ValueError):
+            count = 1
+        last = rows[-1] if rows and rows[-1]["role"] == "user" else None
+        hidden = not (last and wants_gallery(last["content"] or ""))
+        sent = [row for row in reversed(rows) if row["role"] == "user"
+                and (row.get("document_id") or (row.get("image_id") and row.get("image_kind") == "photo"))][:count]
+        if not sent:
+            return [{"document": True, "error": "They have not sent a document or a photo of one in this chat."}]
+        filed = []
+        for row in sent:
+            if row.get("document_id"):
+                kind, row_id = "document", row["document_id"]
+                stored = await asyncio.to_thread(self.store.document, row_id)
+                name, already = (stored or {}).get("title"), row.get("document_lexia_hidden")
+                url = f"/api/documents/{row_id}"
+            else:
+                kind, row_id = "image", row["image_id"]
+                stored = await asyncio.to_thread(self.store.image, row_id)
+                name, already = picture_name(stored or {}), row.get("image_lexia_hidden")
+                url = f"/api/images/{row_id}"
+            if hidden and already:
+                filed.append({"document": True, "url": url, "name": already, "hidden": True, "already": True})
+                continue
+            path = self.config.images_dir / stored["file"] if stored else None
+            if self.lexia is None or path is None or not path.exists():
+                filed.append({"document": True, "url": url, "error": "That document could not be saved here."})
+                continue
+            try:
+                answer = await self.lexia.keep(await asyncio.to_thread(path.read_bytes), name, hidden)
+            except LexiaError as error:
+                filed.append({"document": True, "url": url, "error": str(error)})
+                continue
+            if hidden:
+                await asyncio.to_thread(self.store.set_lexia_hidden, kind, row_id, answer["name"])
+            filed.append({"document": True, "url": url, "name": answer["name"], "title": answer.get("title"),
+                          "hidden": hidden, **({"already": True} if answer.get("status") == "duplicate" else {})})
+        return filed
 
     async def react(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Her reaction on the owner's last message, if she called react with one she has; else None."""

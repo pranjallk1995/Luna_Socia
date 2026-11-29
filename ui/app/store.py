@@ -127,6 +127,21 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS remembered JSONB;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to BIGINT REFERENCES messages(id) ON DELETE SET NULL;
 -- The name a picture has among the owner's hidden images in Luna Visia, once saved there.
 ALTER TABLE images ADD COLUMN IF NOT EXISTS visia_hidden TEXT;
+-- Documents (PDFs) the owner sends in a chat: the file, its name as sent, what its text says (which she reads),
+-- and its name among the owner's hidden documents in Luna Lexia, once saved there.
+CREATE TABLE IF NOT EXISTS documents (
+    id BIGSERIAL PRIMARY KEY,
+    chat_id BIGINT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    file TEXT NOT NULL,
+    title TEXT NOT NULL,
+    pages INTEGER,
+    text TEXT NOT NULL DEFAULT '',
+    lexia_hidden TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS document_id BIGINT REFERENCES documents(id) ON DELETE SET NULL;
+-- A photo the owner sent, once saved among their hidden documents in Luna Lexia (a bill, an ID).
+ALTER TABLE images ADD COLUMN IF NOT EXISTS lexia_hidden TEXT;
 -- Socia's sign-in to the owner's Luna apps: its OAuth client at Sentia's sign-on and the
 -- tokens the owner approved. One row; no refresh token means not connected.
 CREATE TABLE IF NOT EXISTS apps_connection (
@@ -210,10 +225,12 @@ def without_fact(text: str, about: str, fact: str) -> tuple[str, bool]:
 
 MESSAGE_COLUMNS = """m.id, m.chat_id, m.role, m.content, m.image_id, m.photo_note, m.reaction, m.apps, m.created_at, m.edited_at, m.remembered,
                      i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file, i.visia_hidden AS image_visia_hidden,
+                     i.lexia_hidden AS image_lexia_hidden, m.document_id, d.title AS document_title,
+                     d.pages AS document_pages, d.text AS document_text, d.lexia_hidden AS document_lexia_hidden,
                      m.reply_to, r.role AS reply_role, r.content AS reply_content, r.image_id AS reply_image_id,
                      r.photo_note AS reply_photo_note, ri.kind AS reply_image_kind, ri.prompt AS reply_image_prompt"""
 # A message with its picture, and the message it replies to with that one's picture.
-MESSAGE_FROM = ("messages m LEFT JOIN images i ON i.id = m.image_id "
+MESSAGE_FROM = ("messages m LEFT JOIN images i ON i.id = m.image_id LEFT JOIN documents d ON d.id = m.document_id "
                 "LEFT JOIN messages r ON r.id = m.reply_to LEFT JOIN images ri ON ri.id = r.image_id")
 
 
@@ -262,8 +279,9 @@ class SociaStore:
         """Forget her and all her chats; returns their image files, or None if there is no such companion."""
         with self.connect() as db:
             files = [row["file"] for row in db.execute(
-                "SELECT i.file FROM images i JOIN chats c ON c.id = i.chat_id WHERE c.companion_id = %s",
-                (companion_id,)).fetchall()]
+                "SELECT i.file FROM images i JOIN chats c ON c.id = i.chat_id WHERE c.companion_id = %s "
+                "UNION ALL SELECT d.file FROM documents d JOIN chats c ON c.id = d.chat_id WHERE c.companion_id = %s",
+                (companion_id, companion_id)).fetchall()]
             deleted = db.execute("DELETE FROM companions WHERE id = %s RETURNING id", (companion_id,)).fetchone()
         return files if deleted else None
 
@@ -499,8 +517,9 @@ class SociaStore:
     def delete_chat(self, chat_id: int) -> list[str] | None:
         """Forget one chat; returns its image files to delete, or None if there is no such chat."""
         with self.connect() as db:
-            files = [row["file"] for row in db.execute("SELECT file FROM images WHERE chat_id = %s",
-                                                        (chat_id,)).fetchall()]
+            files = [row["file"] for row in db.execute("SELECT file FROM images WHERE chat_id = %s "
+                                                        "UNION ALL SELECT file FROM documents WHERE chat_id = %s",
+                                                        (chat_id, chat_id)).fetchall()]
             deleted = db.execute("DELETE FROM chats WHERE id = %s RETURNING id", (chat_id,)).fetchone()
         return files if deleted else None
 
@@ -530,6 +549,22 @@ class SociaStore:
                 (liked, companion_id)).fetchall()
         return {row["reference"]: {"uses": list(row["uses"]), "likes": row["likes"]} for row in rows}
 
+    def add_document(self, chat_id: int, file: str, title: str, pages: int | None, text: str) -> int:
+        with self.connect() as db:
+            return db.execute("INSERT INTO documents (chat_id, file, title, pages, text) VALUES (%s, %s, %s, %s, %s) "
+                              "RETURNING id", (chat_id, file, title, pages, text)).fetchone()["id"]
+
+    def document(self, document_id: int) -> dict[str, Any] | None:
+        with self.connect() as db:
+            return db.execute("SELECT * FROM documents WHERE id = %s", (document_id,)).fetchone()
+
+    def set_lexia_hidden(self, kind: str, row_id: int, name: str) -> None:
+        """Mark a document (``kind`` "document") or a photo ("image") as kept among the owner's hidden documents in
+        Luna Lexia, under that name there."""
+        table = {"document": "documents", "image": "images"}[kind]
+        with self.connect() as db:
+            db.execute(f"UPDATE {table} SET lexia_hidden = %s WHERE id = %s", (name, row_id))
+
     def set_visia_hidden(self, image_id: int, name: str) -> None:
         """Mark a picture as kept among the owner's hidden images in Luna Visia, under that name there."""
         with self.connect() as db:
@@ -544,13 +579,14 @@ class SociaStore:
 
     def add_message(self, chat_id: int, role: str, content: str, image_id: int | None = None,
                     photo_note: str | None = None, apps: list[dict[str, str]] | None = None,
-                    remembered: list[dict[str, str]] | None = None, reply_to: int | None = None) -> dict[str, Any]:
+                    remembered: list[dict[str, str]] | None = None, reply_to: int | None = None,
+                    document_id: int | None = None) -> dict[str, Any]:
         with self.connect() as db:
             row = db.execute(
-                "INSERT INTO messages (chat_id, role, content, image_id, photo_note, apps, remembered, reply_to) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                "INSERT INTO messages (chat_id, role, content, image_id, photo_note, apps, remembered, reply_to, document_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (chat_id, role, content, image_id, photo_note, Jsonb(apps) if apps else None,
-                 Jsonb(remembered) if remembered else None, reply_to)).fetchone()
+                 Jsonb(remembered) if remembered else None, reply_to, document_id)).fetchone()
             db.execute("UPDATE chats SET updated_at = now() WHERE id = %s", (chat_id,))
             return db.execute(f"SELECT {MESSAGE_COLUMNS} FROM {MESSAGE_FROM} "
                               "WHERE m.id = %s", (row["id"],)).fetchone()
@@ -576,30 +612,36 @@ class SociaStore:
                               "JOIN companions g ON g.id = c.companion_id WHERE m.id = %s", (message_id,)).fetchone()
 
     def delete_message(self, message_id: int) -> list[str] | None:
-        """Forget one message, and its photo or picture; returns the image files to delete,
+        """Forget one message, and its photo, picture or document; returns the files to delete,
         or None if there is no such message. Luna no longer sees it either."""
         with self.connect() as db, db.transaction():
-            row = db.execute("DELETE FROM messages WHERE id = %s RETURNING image_id", (message_id,)).fetchone()
+            row = db.execute("DELETE FROM messages WHERE id = %s RETURNING image_id, document_id", (message_id,)).fetchone()
             if row is None:
                 return None
-            if row["image_id"] is None:
-                return []
-            image = db.execute(
-                "DELETE FROM images WHERE id = %s AND NOT EXISTS (SELECT 1 FROM messages WHERE image_id = %s) "
-                "RETURNING file", (row["image_id"], row["image_id"])).fetchone()
-        return [image["file"]] if image else []
+            return self._orphans(db, [row])
 
     def delete_after(self, chat_id: int, message_id: int) -> list[str]:
-        """Forget every message in a chat after one, with their photos and pictures; returns the image files to delete."""
+        """Forget every message in a chat after one, with their photos, pictures and documents; returns the files
+        to delete."""
         with self.connect() as db, db.transaction():
-            rows = db.execute("DELETE FROM messages WHERE chat_id = %s AND id > %s RETURNING image_id",
+            rows = db.execute("DELETE FROM messages WHERE chat_id = %s AND id > %s RETURNING image_id, document_id",
                               (chat_id, message_id)).fetchall()
-            images = [row["image_id"] for row in rows if row["image_id"] is not None]
-            if not images:
-                return []
-            gone = db.execute(
+            return self._orphans(db, rows)
+
+    @staticmethod
+    def _orphans(db: psycopg.Connection, rows: list[dict[str, Any]]) -> list[str]:
+        """Delete the images and documents of deleted messages that no other message shows; their files."""
+        images = [row["image_id"] for row in rows if row["image_id"] is not None]
+        documents = [row["document_id"] for row in rows if row.get("document_id") is not None]
+        gone = []
+        if images:
+            gone += db.execute(
                 "DELETE FROM images i WHERE i.id = ANY(%s) AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.image_id = i.id) "
                 "RETURNING file", (images,)).fetchall()
+        if documents:
+            gone += db.execute(
+                "DELETE FROM documents d WHERE d.id = ANY(%s) "
+                "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.document_id = d.id) RETURNING file", (documents,)).fetchall()
         return [row["file"] for row in gone]
 
     def edit_message(self, message_id: int, content: str) -> dict[str, Any] | None:

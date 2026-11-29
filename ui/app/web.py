@@ -32,6 +32,7 @@ from app.apps import LunaApps
 from app.avatar import Avatar
 from app.chat import Conversation, normalized_photo, serialize, serialize_chat, serialize_companion
 from app.config import SociaConfig
+from app.documents import Lexia, LexiaError, is_pdf
 from app.images import ImageService
 from app import model_usage
 from app.memory import ExportError, MemoryReader, parse_export
@@ -113,9 +114,10 @@ def first_name(user: dict[str, Any]) -> str:
 
 def create_app(config: SociaConfig, store: SociaStore, conversation: Conversation, images: ImageService, voice: Voice,
                auth_transport: httpx.AsyncBaseTransport | None = None, reader: MemoryReader | None = None,
-               apps: LunaApps | None = None, vault: HiddenVault | None = None) -> Starlette:
+               apps: LunaApps | None = None, vault: HiddenVault | None = None, lexia: Lexia | None = None) -> Starlette:
     sessions = Sessions(config, auth_transport)
     vault = vault or HiddenVault(config)
+    lexia = lexia or Lexia(config)
     samples: dict[str, bytes] = {}
 
     async def owner(request: Request) -> dict[str, Any] | Response:
@@ -358,6 +360,13 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
         if len(uploads) > SociaConfig.PHOTOS_SEEN:
             return JSONResponse({"error": f"Send {SociaConfig.PHOTOS_SEEN} photos at most at once."}, 400)
         photo = [await upload.read() for upload in uploads]
+        # PDFs sent beside (or instead of) photos; she reads their text.
+        sent_documents = [u for u in form.getlist("document") if hasattr(u, "read")]
+        if len(sent_documents) > SociaConfig.PHOTOS_SEEN:
+            return JSONResponse({"error": f"Send {SociaConfig.PHOTOS_SEEN} documents at most at once."}, 400)
+        documents = [(upload.filename or "document.pdf", await upload.read()) for upload in sent_documents]
+        if any(not is_pdf(data) for _, data in documents):
+            return JSONResponse({"error": "Only PDF documents can be sent."}, 400)
         try:
             companion_id = int(form.get("companion_id") or "")
             chat_id = int(form["chat_id"]) if form.get("chat_id") else None
@@ -375,7 +384,7 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
             again = await asyncio.to_thread(store.message, resend)
             if again is None or again["role"] != "user" or chat_id is None or again["chat_id"] != chat_id:
                 return JSONResponse({"error": "That message is not one of yours in this chat."}, 404)
-        elif not text and not photo:
+        elif not text and not photo and not documents:
             return JSONResponse({"error": "Say something or send a photo."}, 400)
         row = await asyncio.to_thread(store.companion, companion_id)
         if row is None:
@@ -396,7 +405,7 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
                 answer = (conversation.resend(row, chat_id, resend, await owner_name(user), str(form.get("timezone") or ""))
                           if resend is not None else
                           conversation.send(row, chat_id, text, photo or None, await owner_name(user),
-                                            str(form.get("timezone") or ""), reply_to))
+                                            str(form.get("timezone") or ""), reply_to, documents))
                 async for event in answer:
                     queue.put_nowait(event)
             except Exception as error:  # noqa: BLE001 - shown in the chat
@@ -436,6 +445,37 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
             return FileResponse(path, filename=download_name(row, path.suffix),
                                 headers={"Cache-Control": "private, no-cache"})
         return FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+    async def document(request: Request) -> Response:
+        """A document sent in the chat, opened in the browser under the name it was sent with."""
+        user = await owner(request)
+        if isinstance(user, Response):
+            return user
+        row = await asyncio.to_thread(store.document, int(request.path_params["document_id"]))
+        path = config.images_dir / row["file"] if row else None
+        if not path or not path.exists():
+            return JSONResponse({"error": "no such document"}, 404)
+        disposition = "attachment" if request.query_params.get("download") else "inline"
+        return FileResponse(path, media_type="application/pdf", filename=row["title"], content_disposition_type=disposition,
+                            headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+    async def keep_document(request: Request) -> Response:
+        """Keep a document sent in the chat among your hidden documents in Luna Lexia, once."""
+        user = await owner(request)
+        if isinstance(user, Response):
+            return user
+        row = await asyncio.to_thread(store.document, int(request.path_params["document_id"]))
+        path = config.images_dir / row["file"] if row else None
+        if not path or not path.exists():
+            return JSONResponse({"error": "no such document"}, 404)
+        if row.get("lexia_hidden"):
+            return JSONResponse({"name": row["lexia_hidden"], "status": "duplicate"})
+        try:
+            kept = await lexia.keep(await asyncio.to_thread(path.read_bytes), row["title"])
+        except LexiaError as error:
+            return JSONResponse({"error": str(error)}, 502)
+        await asyncio.to_thread(store.set_lexia_hidden, "document", row["id"], kept["name"])
+        return JSONResponse({"name": kept["name"], "status": kept.get("status", "created"), "title": kept.get("title")})
 
     async def keep_hidden(request: Request) -> Response:
         """Keep a chat picture (hers or your photo) among your hidden images in Luna Visia, once."""
@@ -915,6 +955,8 @@ def create_app(config: SociaConfig, store: SociaStore, conversation: Conversatio
         Route("/api/send", send, methods=["POST"]),
         Route("/api/images/{image_id:int}", image),
         Route("/api/images/{image_id:int}/visia-hidden", keep_hidden, methods=["POST"]),
+        Route("/api/documents/{document_id:int}", document),
+        Route("/api/documents/{document_id:int}/lexia-hidden", keep_document, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speech/{message_id:int}", speech),
         Route("/api/status", status),

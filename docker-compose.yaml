@@ -37,6 +37,9 @@ services:
       # Keeping a chat picture among your hidden images in Luna Visia: the same value as in Luna_Visia/.env.
       LUNAVISIA_COMPANION_TOKEN: ${LUNAVISIA_COMPANION_TOKEN:-lunavisia-companion-dev-token-for-localhost-only}
       LUNAVISIA_API_URL: ${LUNAVISIA_API_URL:-http://luna-visia-mcp:8000}
+      # Keeping a document you send among your hidden documents in Luna Lexia: the same value as in Luna_Lexia/.env.
+      LUNALEXIA_COMPANION_TOKEN: ${LUNALEXIA_COMPANION_TOKEN:-}
+      LUNALEXIA_API_URL: ${LUNALEXIA_API_URL:-http://luna-lexia-mcp:8000}
       TZ: Asia/Kolkata
     volumes:
       - socia_data:/data

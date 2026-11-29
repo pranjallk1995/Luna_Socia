@@ -265,6 +265,16 @@ latest pictures (up to 3) among your hidden images, and only in your visible gal
 say so ("in my gallery", "not hidden"). If you plainly ask and she only says she did, it is
 saved anyway.
 
+**Documents.** The photo button takes PDFs too (up to 3 at once, with photos, or pasted). A PDF shows as
+a card that opens it, and she reads its text, so she can talk about a statement or a report; a
+scanned PDF with no text she knows only by name. The lock on the card, or asking her ("save this in
+Lexia"), keeps it among your hidden documents in [Luna Lexia](https://github.com/pranjallk1995/Luna_Lexia),
+which reads and files it; a photo of a bill or an ID can go the same way. It goes into your visible
+library only when you say so ("in my library", "not hidden"). Lexia does not take the same document
+twice, even downloaded again with other bytes, and its route only takes documents in. This needs
+`LUNALEXIA_COMPANION_TOKEN`, the same value in `.env` here and in `Luna_Lexia/.env`, and Luna Lexia 2.5.0
+or later.
+
 When your computer has more than one speaker, choose the one her voice plays on under
 "Speaker" in the chat's settings (Chrome and Edge; other browsers use the default). The browser
 names its speakers once Socia may use the microphone, so "Find speakers" asks for it first. The
@@ -392,6 +402,17 @@ erDiagram
         timestamptz created_at
         int8 chat_id FK
         text visia_hidden
+        text lexia_hidden
+    }
+    documents {
+        int8 id PK
+        int8 chat_id FK
+        text file
+        text title
+        int4 pages
+        text text
+        text lexia_hidden
+        timestamptz created_at
     }
     memory_lines {
         int8 companion_id PK, FK
@@ -426,6 +447,7 @@ erDiagram
         timestamptz edited_at
         jsonb remembered
         int8 reply_to FK
+        int8 document_id FK
     }
     owner_profile {
         bool singleton PK
@@ -443,6 +465,8 @@ erDiagram
     chats ||--o{ messages : "chat_id"
     images ||--o{ messages : "image_id"
     messages |o--o{ messages : "reply_to"
+    chats ||--o{ documents : "chat_id"
+    documents ||--o{ messages : "document_id"
     companions ||--o{ memory_lines : "companion_id"
     images ||--o{ picture_references : "image_id"
     companions ||--o{ picture_references : "companion_id"

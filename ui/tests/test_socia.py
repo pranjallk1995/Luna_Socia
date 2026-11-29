@@ -36,6 +36,28 @@ def config(data_dir: Path = Path("/tmp/socia-test")) -> SociaConfig:
                        ollama_url="http://ollama", imagegen_url="http://imagegen", data_dir=data_dir)
 
 
+def minimal_pdf(lines: list[str], pages: int = 1) -> bytes:
+    """A small valid PDF whose pages carry ``lines`` as real text."""
+    stream = "BT /F1 12 Tf 72 720 Td 14 TL " + " ".join(f"({line}) Tj T*" for line in lines) + " ET"
+    kids = " ".join(f"{3 + 2 * index} 0 R" for index in range(pages))
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>"]
+    font = 3 + 2 * pages
+    for index in range(pages):
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                       f"/Resources << /Font << /F1 {font} 0 R >> >> /Contents {4 + 2 * index} 0 R >>")
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+    objects.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    output, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(output))
+        output += f"{number} 0 obj\n{body}\nendobj\n".encode()
+    xref = len(output)
+    output += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    output += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    output += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return output
+
+
 def png(color: str = "red") -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", (64, 48), color).save(buffer, "PNG")
@@ -54,6 +76,7 @@ class MemoryStore:
         self.apps: dict | None = None
         self.owner = {"name": "", "about": ""}
         self.picture_references: list[dict] = []
+        self.documents_: list[dict] = []
 
     def owner_profile(self):
         return dict(self.owner)
@@ -259,6 +282,17 @@ class MemoryStore:
     def set_visia_hidden(self, image_id, name):
         self.image(image_id)["visia_hidden"] = name
 
+    def add_document(self, chat_id, file, title, pages, text):
+        self.documents_.append({"id": len(self.documents_) + 1, "chat_id": chat_id, "file": file, "title": title,
+                                "pages": pages, "text": text, "lexia_hidden": None})
+        return len(self.documents_)
+
+    def document(self, document_id):
+        return next((d for d in self.documents_ if d["id"] == document_id), None)
+
+    def set_lexia_hidden(self, kind, row_id, name):
+        (self.document(row_id) if kind == "document" else self.image(row_id))["lexia_hidden"] = name
+
     def delete_after(self, chat_id, message_id):
         gone = [m for m in self.messages if m["chat_id"] == chat_id and m["id"] > message_id]
         self.messages = [m for m in self.messages if m not in gone]
@@ -283,7 +317,7 @@ class MemoryStore:
         return history
 
     def add_message(self, chat_id, role, content, image_id=None, photo_note=None, apps=None, remembered=None,
-                    reply_to=None):
+                    reply_to=None, document_id=None):
         image = self.image(image_id) if image_id else None
         quoted = next((m for m in self.messages if m["id"] == reply_to), None) if reply_to else None
         row = {"id": len(self.messages) + 1, "chat_id": chat_id, "role": role, "content": content,
@@ -293,7 +327,11 @@ class MemoryStore:
                "image_file": image and image["file"], "reply_to": reply_to,
                "reply_role": quoted and quoted["role"], "reply_content": quoted and quoted["content"],
                "reply_image_id": quoted and quoted["image_id"], "reply_photo_note": quoted and quoted["photo_note"],
-               "reply_image_kind": quoted and quoted["image_kind"], "reply_image_prompt": quoted and quoted["image_prompt"]}
+               "reply_image_kind": quoted and quoted["image_kind"], "reply_image_prompt": quoted and quoted["image_prompt"],
+               "document_id": document_id}
+        document = self.document(document_id) if document_id else None
+        for key in ("title", "pages", "text", "lexia_hidden"):
+            row[f"document_{key}"] = document and document[key]
         self.messages.append(row)
         return row
 
@@ -334,6 +372,10 @@ class MemoryStore:
         for row in rows:
             image = self.image(row["image_id"]) if row.get("image_id") else None
             row["image_visia_hidden"] = image and image.get("visia_hidden")
+            row["image_lexia_hidden"] = image and image.get("lexia_hidden")
+            document = self.document(row["document_id"]) if row.get("document_id") else None
+            for key in ("title", "pages", "text", "lexia_hidden"):
+                row[f"document_{key}"] = document and document[key]
         return rows[-limit:]
 
     def message(self, message_id):
@@ -641,16 +683,16 @@ class ConversationTests(unittest.TestCase):
         self.folder.cleanup()
 
     def run_turn(self, rounds, text="", photo=None, chat_id=None, her=None, completion=None, apps=None, faces=None,
-                 reply_to=None, vault=None):
+                 reply_to=None, vault=None, lexia=None, documents=None):
         seen: dict = {"name": completion} if completion else {}
         ollama_transport, images_transport = fake_services(rounds, seen)
         conversation = Conversation(self.config, self.store, Ollama(self.config, ollama_transport),
-                                    ImageService(self.config, images_transport), apps, faces, vault=vault)
+                                    ImageService(self.config, images_transport), apps, faces, vault=vault, lexia=lexia)
 
         async def collect():
             companion = self.store.companion((her or self.her)["id"])
             events = [event async for event in conversation.send(companion, chat_id, text, photo, "Pranjall", "Asia/Kolkata",
-                                                                 reply_to)]
+                                                                 reply_to, documents)]
             await asyncio.gather(*conversation.background)
             return events
 
@@ -983,6 +1025,71 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(vault.kept, [])
         kept = next(e for e in events if e["type"] == "kept")["pictures"]
         self.assertIn("did not come out", kept[0]["error"])
+
+    STATEMENT = ["ACME BANK STATEMENT MARCH 2026", "Opening balance 10,000.00", "Closing balance 20,500.00"]
+
+    class Lexia:
+        def __init__(self, fail=None, status="created"):
+            self.kept, self.fail, self.status = [], fail, status
+
+        async def keep(self, data, name, hidden=True):
+            from app.documents import LexiaError
+            if self.fail:
+                raise LexiaError(self.fail)
+            self.kept.append({"data": data, "name": name, "hidden": hidden})
+            return {"status": self.status, "name": name, "title": "Acme Bank statement, March 2026"}
+
+    def test_she_reads_a_pdf_sent_in_the_chat(self):
+        pdf = minimal_pdf(self.STATEMENT, pages=2)
+        events, seen = self.run_turn([[{"content": "Your balance doubled 🎉"}]], text="look at this",
+                                     documents=[("C:\\stuff\\statement march.pdf", pdf)])
+        sent = next(e for e in events if e["type"] == "user")["message"]
+        self.assertEqual((sent["content"], sent["document"]["title"], sent["document"]["pages"]),
+                         ("look at this", "statement march.pdf", 2))
+        self.assertEqual(sent["document"]["url"], f"/api/documents/{sent['document']['id']}")
+        said = [m["content"] for m in streamed(seen)[0]["messages"] if m["role"] == "user"][-1]
+        self.assertIn("look at this\n[Document: statement march.pdf, 2 pages. It reads: ACME BANK STATEMENT MARCH 2026", said)
+        # She reads it rather than looking at it: no vision model for a document.
+        self.assertFalse(any(m.get("images") for m in streamed(seen)[0]["messages"]))
+
+    def test_she_saves_the_document_in_lexia_hidden_by_default(self):
+        lexia = self.Lexia()
+        save = {"function": {"name": "save_document", "arguments": {}}}
+        pdf = minimal_pdf(self.STATEMENT)
+        events, _ = self.run_turn([[{"content": "Filed it 📁", "tool_calls": [save]}]], text="keep this safe",
+                                  documents=[("statement.pdf", pdf)], lexia=lexia)
+        self.assertEqual(lexia.kept, [{"data": pdf, "name": "statement.pdf", "hidden": True}])
+        filed = next(e for e in events if e["type"] == "filed")["documents"]
+        self.assertEqual((filed[0]["name"], filed[0]["hidden"]), ("statement.pdf", True))
+        self.assertEqual(self.store.documents_[0]["lexia_hidden"], "statement.pdf")
+
+    def test_a_plain_ask_to_save_in_lexia_saves_it_even_if_she_only_says_so(self):
+        lexia = self.Lexia()
+        chat = self.store.create_chat(self.her["id"])
+        self.config.images_dir.mkdir(parents=True, exist_ok=True)
+        (self.config.images_dir / "bill.jpg").write_bytes(png("white"))
+        image = self.store.add_image(chat["id"], "photo", "bill.jpg")
+        self.store.add_message(chat["id"], "user", "my electricity bill", image)
+        self.store.add_message(chat["id"], "luna", "Ouch, that's a lot ⚡")
+        self.run_turn([[{"content": "Done!"}]], text="save it in lexia please", chat_id=chat["id"], lexia=lexia)
+        # A photo of a document goes to Lexia too, hidden.
+        self.assertEqual([(k["data"], k["hidden"]) for k in lexia.kept], [(png("white"), True)])
+        self.assertTrue(self.store.image(image)["lexia_hidden"])
+        # Her own pictures are never filed as documents, and the library only when asked.
+        self.run_turn([[{"content": "Okay"}]], text="put it in lexia, in my library not hidden", chat_id=chat["id"], lexia=lexia)
+        self.assertEqual([k["hidden"] for k in lexia.kept], [True, False])
+
+    def test_a_document_already_in_lexia_or_lexia_down_is_said(self):
+        save = {"function": {"name": "save_document", "arguments": {}}}
+        events, seen = self.run_turn([[{"content": "", "tool_calls": [save]}], [{"content": "Already there 😊"}]],
+                                     text="file this", documents=[("a.pdf", minimal_pdf(self.STATEMENT))],
+                                     lexia=self.Lexia(status="duplicate"))
+        self.assertIn("Already in Lexia", streamed(seen)[1]["messages"][-1]["content"])
+        events, seen = self.run_turn([[{"content": "", "tool_calls": [save]}], [{"content": "Hmm 😕"}]],
+                                     text="file this", documents=[("b.pdf", minimal_pdf(self.STATEMENT))],
+                                     lexia=self.Lexia(fail="Luna Lexia could not be reached"))
+        filed = next(e for e in events if e["type"] == "filed")["documents"]
+        self.assertEqual(filed[0]["error"], "Luna Lexia could not be reached")
 
     def test_a_picture_that_could_not_be_saved_says_why(self):
         chat, _ = self.a_chat_with_a_photo()
@@ -1405,7 +1512,7 @@ class FakeVoice:
 
 
 class GateTests(unittest.TestCase):
-    def client(self, user, cfg=None, reader=None, vault=None):
+    def client(self, user, cfg=None, reader=None, vault=None, lexia=None):
         def auth(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=user) if user else httpx.Response(401, json={})
 
@@ -1414,11 +1521,11 @@ class GateTests(unittest.TestCase):
         self.voice = FakeVoice()
         self.conversation = Conversation(cfg, store, None, None)
         app = create_app(cfg, store, self.conversation, None, self.voice, httpx.MockTransport(auth), reader=reader,
-                         vault=vault)
+                         vault=vault, lexia=lexia)
         return TestClient(app, follow_redirects=False)
 
-    def owner(self, cfg=None, reader=None, vault=None):
-        client = self.client({"user_id": "owner", "name": "Pranjall Kumar"}, cfg, reader, vault)
+    def owner(self, cfg=None, reader=None, vault=None, lexia=None):
+        client = self.client({"user_id": "owner", "name": "Pranjall Kumar"}, cfg, reader, vault, lexia)
         client.cookies.set("luna_sso", "token")
         return client
 
@@ -2337,6 +2444,39 @@ class DownloadTests(unittest.TestCase):
         row = {"id": 1, "role": "luna", "content": "", "created_at": datetime.now(timezone.utc), "image_id": image,
                "image_visia_hidden": "luna-1.png"}
         self.assertEqual(serialize(row)["visia_hidden"], "luna-1.png")
+
+    def test_a_document_is_sent_opened_and_kept_in_lexia_once(self):
+        from dataclasses import replace
+
+        from app.documents import Lexia
+
+        sent = []
+
+        def lexia(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return httpx.Response(201, json={"status": "created", "name": "statement.pdf", "title": "A statement"})
+
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = replace(config(Path(folder)), lexia_token="l" * 32, lexia_url="http://lexia")
+            gate = GateTests()
+            client = gate.owner(cfg, lexia=Lexia(cfg, httpx.MockTransport(lexia)))
+            her = gate.store.create_companion("Luna", {}, "af_heart")
+            refused = client.post("/api/send", data={"companion_id": str(her["id"])},
+                                  files={"document": ("notes.txt", b"just text", "text/plain")})
+            cfg.images_dir.mkdir(parents=True)
+            (cfg.images_dir / "s.pdf").write_bytes(minimal_pdf(["A statement"]))
+            chat = gate.store.create_chat(her["id"])
+            doc = gate.store.add_document(chat["id"], "s.pdf", "statement.pdf", 1, "A statement")
+            opened = client.get(f"/api/documents/{doc}")
+            first = client.post(f"/api/documents/{doc}/lexia-hidden")
+            again = client.post(f"/api/documents/{doc}/lexia-hidden")
+        self.assertEqual((refused.status_code, refused.json()["error"]), (400, "Only PDF documents can be sent."))
+        self.assertEqual((opened.status_code, opened.headers["content-type"]), (200, "application/pdf"))
+        self.assertIn('filename="statement.pdf"', opened.headers["content-disposition"])
+        self.assertEqual(first.json()["status"], "created")
+        self.assertEqual(again.json(), {"name": "statement.pdf", "status": "duplicate"})
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["hidden"])
 
     def test_keeping_a_picture_in_visia_says_why_it_failed(self):
         from dataclasses import replace

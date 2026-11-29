@@ -578,3 +578,24 @@ button, textarea, input, select { font: inherit; color: inherit; }
 @media (pointer: coarse) {
   .sc-picture-hide { width: 2.5rem; height: 2.5rem; right: 3.4rem; }
 }
+/* Documents: a card in the chat that opens the PDF, with a lock that keeps it among your hidden documents in Luna
+   Lexia, and a chip for a PDF waiting to be sent. */
+.sc-doc { display: flex; align-items: center; gap: 0.35rem; max-width: 100%; margin-bottom: 0.25rem; }
+.sc-doc-open {
+  display: flex; align-items: center; gap: 0.6rem; min-width: 12rem; max-width: 22rem; padding: 0.6rem 0.8rem;
+  border: 1px solid var(--lv-border); border-radius: 0.9rem; background: var(--sc-luna); color: var(--lv-text);
+  text-decoration: none;
+}
+.sc-doc-open:hover { background: var(--lv-control-hover); }
+.sc-doc-text { display: grid; min-width: 0; }
+.sc-doc-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.85rem; font-weight: 600; }
+.sc-doc-text small { color: var(--lv-muted); font-size: 0.72rem; }
+.sc-doc-keep.sc-busy { opacity: 0.6; cursor: progress; }
+.sc-doc-keep.sc-kept { color: #c4a3ff; cursor: default; }
+.sc-attachment-doc {
+  display: inline-flex; align-items: center; gap: 0.35rem; max-width: 12rem; padding: 0.4rem 0.55rem;
+  border-radius: 0.6rem; background: var(--lv-control); font-size: 0.75rem;
+}
+.sc-attachment-doc span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-attachment-pdf { width: auto; }
+@media (pointer: coarse) { .sc-doc-keep { width: 2.5rem; height: 2.5rem; } }
