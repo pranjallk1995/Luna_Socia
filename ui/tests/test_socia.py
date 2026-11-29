@@ -927,9 +927,11 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(kept, [{"url": f"/api/images/{image}", "name": vault.kept[0]["name"] + ".png", "hidden": True}])
         self.assertEqual(self.store.image(image)["visia_hidden"], vault.kept[0]["name"] + ".png")
         self.assertIn("save_picture", [tool["function"]["name"] for tool in streamed(seen)[0]["tools"]])
-        # Already among the hidden images: not sent to Visia again.
-        self.run_turn([[{"content": "Done ❤️", "tool_calls": [save]}]], text="save it again", chat_id=chat["id"], vault=vault)
+        # Already among the hidden images: not sent to Visia again, and she is told so.
+        events, seen = self.run_turn([[{"content": "", "tool_calls": [save]}], [{"content": "It's already there ❤️"}]],
+                                     text="save it again", chat_id=chat["id"], vault=vault)
         self.assertEqual(len(vault.kept), 1)
+        self.assertIn("Already saved before", streamed(seen)[1]["messages"][-1]["content"])
 
     def test_a_plain_ask_to_save_in_visia_saves_it_even_if_she_only_says_so(self):
         # 29 November: "Ah... Lovly... Try saving this in visia... Can u?" got only "these moments deserve to be saved".

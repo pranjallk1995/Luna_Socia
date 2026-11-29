@@ -137,12 +137,15 @@ def wants_gallery(text: str) -> bool:
 
 def kept_result(kept: list[dict[str, Any]]) -> str:
     """What her save_picture call did, as she reads it: saved, or why not."""
-    saved = [item["name"] for item in kept if item.get("name")]
+    saved = [item["name"] for item in kept if item.get("name") and not item.get("already")]
+    already = [item["name"] for item in kept if item.get("already")]
     failed = [item["error"] for item in kept if item.get("error")]
     where = "among their hidden images" if all(item.get("hidden", True) for item in kept if item.get("name")) else "in their gallery"
     parts = []
     if saved:
         parts.append(f"Saved {where} in Luna Visia: {', '.join(saved)}.")
+    if already:
+        parts.append(f"Already saved before, not saved again: {', '.join(already)}.")
     if failed:
         parts.append(f"Not saved: {failed[0]}")
     return " ".join(parts)
@@ -1122,7 +1125,7 @@ class Conversation:
         for row in pictures:
             url = f"/api/images/{row['image_id']}"
             if hidden and row.get("image_visia_hidden"):
-                kept.append({"url": url, "name": row["image_visia_hidden"], "hidden": True})
+                kept.append({"url": url, "name": row["image_visia_hidden"], "hidden": True, "already": True})
                 continue
             image = await asyncio.to_thread(self.store.image, row["image_id"])
             path = self.config.images_dir / image["file"] if image else None
@@ -1138,7 +1141,8 @@ class Conversation:
             if hidden:
                 await asyncio.to_thread(self.store.set_visia_hidden, row["image_id"], answer["name"])
                 row["image_visia_hidden"] = answer["name"]
-            kept.append({"url": url, "name": answer["name"], "hidden": hidden})
+            kept.append({"url": url, "name": answer["name"], "hidden": hidden,
+                         **({"already": True} if answer.get("status") == "duplicate" else {})})
         return kept
 
     async def react(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
