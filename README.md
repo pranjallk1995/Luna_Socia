@@ -260,6 +260,11 @@ the gallery, its searches, or any app's tools. It is tagged `luna socia` and her
 so Socia can never read your hidden images back. It needs Luna Visia 2.1.0 or later and
 `LUNAVISIA_COMPANION_TOKEN` in `.env`, the same value as in `Luna_Visia/.env`.
 
+You can also just ask her ("save this in Visia"): her `save_picture` tool saves the chat's
+latest pictures (up to 3) among your hidden images, and only in your visible gallery when you
+say so ("in my gallery", "not hidden"). If you plainly ask and she only says she did, it is
+saved anyway.
+
 When your computer has more than one speaker, choose the one her voice plays on under
 "Speaker" in the chat's settings (Chrome and Edge; other browsers use the default). The browser
 names its speakers once Socia may use the microphone, so "Find speakers" asks for it first. The
