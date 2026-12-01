@@ -231,7 +231,7 @@ async def facts_about_them(ask, her: str, messages: list[dict[str, str]]) -> lis
     """The lasting facts about the owner in what they wrote to her in a chat: their own words only (what their photos
     showed made "facts" such as "They have a lamp"), CHAT_STRETCH messages at a time, each fact then checked against
     their words with a yes or no."""
-    theirs = [{"role": "user", "text": re.sub(r"\s*\[with a photo: [^\]]*\]", "", m["text"]).strip()}
+    theirs = [{"role": "user", "text": re.sub(r"\[with a photo: [^\]]*\]", "", m["text"]).strip()}
               for m in messages if m["role"] == "user"]
     theirs = [m for m in theirs if m["text"]]
     facts: list[str] = []

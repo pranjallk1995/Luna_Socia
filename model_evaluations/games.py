@@ -29,6 +29,8 @@ from app.config import SociaConfig
 from app.chat import with_secret_nudge, without_written_pictures, written_notes
 from app.persona import DEFAULT_PERSONA, TOOLS, system_prompt
 
+CHAT_PATH = "/api/chat"
+
 # Made up, everyday things, varied enough to need real narrowing.
 SECRETS = ["an elephant", "a pizza", "a guitar", "the moon", "a cricket bat", "a penguin"]
 MAX_QUESTIONS = 20
@@ -87,7 +89,7 @@ class Player:
         """The owner's side or the judge: the same model, temperature 0."""
         body = {"model": self.config.chat_model, "messages": [{"role": "user", "content": prompt}], "stream": False,
                 "think": False, "options": {"num_ctx": self.config.context_tokens, "temperature": 0}}
-        return (self.client.post("/api/chat", json=body).json().get("message") or {}).get("content", "").strip()
+        return (self.client.post(CHAT_PATH, json=body).json().get("message") or {}).get("content", "").strip()
 
     def her(self, history: list[dict], notes: list[str]) -> str:
         """Her reply as Socia would get it, with her notes and the note tool in the notes variant."""
@@ -96,14 +98,17 @@ class Player:
         prompt = system_prompt(companion, OWNER, datetime(2026, 11, 13, 20, 30), notes="\n".join(notes) if product else "")
         if notes and not product:
             prompt += NOTES.format(notes="\n".join(f"- {n}" for n in notes))
-        tools = TOOLS if product else [*OLD_TOOLS, NOTE_TOOL] if self.variant.get("notes") else OLD_TOOLS
+        if product:
+            tools = TOOLS
+        else:
+            tools = [*OLD_TOOLS, NOTE_TOOL] if self.variant.get("notes") else OLD_TOOLS
         messages = [{"role": "system", "content": prompt},
                     *(with_secret_nudge(history, "\n".join(notes)) if product else history)]
         options = {"num_ctx": self.config.context_tokens, "temperature": self.config.temperature,
                    "repeat_penalty": self.variant["repeat_penalty"], "repeat_last_n": 256}
         body = {"model": self.config.chat_model, "messages": messages, "tools": tools, "stream": False,
                 "think": bool(self.variant.get("think")), "options": options}
-        message = self.client.post("/api/chat", json=body).json().get("message") or {}
+        message = self.client.post(CHAT_PATH, json=body).json().get("message") or {}
         text = (message.get("content") or "").strip()
         calls = [c for c in message.get("tool_calls") or [] if (c.get("function") or {}).get("name") == "note"]
         if product:
@@ -122,7 +127,7 @@ class Player:
                       {"role": "tool", "content": "Noted. Only you can see it."}]
             body = {**body, "messages": follow}
             body.pop("tools")
-            text = ((self.client.post("/api/chat", json=body).json().get("message") or {}).get("content") or "").strip()
+            text = ((self.client.post(CHAT_PATH, json=body).json().get("message") or {}).get("content") or "").strip()
         return text
 
 

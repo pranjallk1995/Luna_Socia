@@ -50,7 +50,9 @@ def read_pdf(data: bytes) -> tuple[int, str]:
 
 def document_note(title: str, pages: int | None, text: str) -> str:
     """What she reads for a document in the chat: its name, its length, and the start of its text."""
-    size = f", {pages} page{'s' if pages != 1 else ''}" if pages else ""
+    size = ""
+    if pages:
+        size = f", {pages} page{'s' if pages != 1 else ''}"
     if not text:
         return f"[Document: {title}{size}; scanned, with no text to read]"
     excerpt = text if len(text) <= EXCERPT_CHARS else text[:EXCERPT_CHARS - 1].rstrip() + "…"

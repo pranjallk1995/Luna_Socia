@@ -67,7 +67,6 @@ async def main() -> None:
     store = SociaStore(config.database_url)
     ollama = Ollama(config)
     faces = Faces(config)
-    conversation = socia_chat.Conversation(config, store, ollama, None, faces=None if args.no_faces else faces)
     her = store.companion(args.companion)
     looks = config.profile_path(her["id"]).with_suffix(".txt")
     prompt = system_prompt(her, NAME, datetime(2026, 11, 17, 21, 0), looks.read_text() if looks.exists() else "")
@@ -76,7 +75,8 @@ async def main() -> None:
                                                     SociaConfig.PHOTO_SEEN_SIDE // 2)).decode()
     same = {}
     if (args.folder / "same.txt").exists():
-        same = dict(line.split()[:2] for line in (args.folder / "same.txt").read_text().splitlines() if line.strip())
+        lines = (args.folder / "same.txt").read_text().splitlines()
+        same = {parts[0]: parts[1] for parts in (line.split() for line in lines) if len(parts) >= 2}
     her_pictures = [config.profile_path(her["id"]), *config.references(her["id"])]
 
     records = []

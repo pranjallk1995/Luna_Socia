@@ -47,7 +47,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     config = SociaConfig.from_env()
     store = SociaStore(config.database_url)
-    for attempt in range(30):
+    for _ in range(30):
         try:
             store.initialize()
             break

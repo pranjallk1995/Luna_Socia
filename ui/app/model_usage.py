@@ -134,7 +134,7 @@ def process_gpu() -> dict[str, float] | None:
     torch = sys.modules.get("torch")
     if torch is None:
         # Models outside torch: what was measured as each loaded, and the CUDA runtime's own share.
-        loaded = [m.vram_mb for m in list(_MODELS) if m.vram_mb is not None and m.state()[0]]
+        loaded = [m.vram_mb for m in _MODELS.copy() if m.vram_mb is not None and m.state()[0]]
         if _context_mb is None and not loaded:
             return None
         context = _context_mb or 0.0
@@ -154,7 +154,7 @@ def report(app: str) -> dict[str, Any]:
     """What ``GET /api/models`` answers: this app's own models and its share of the GPU."""
     return {
         "app": app,
-        "models": sorted((model.status() for model in list(_MODELS)), key=lambda row: row["name"]),
+        "models": sorted((model.status() for model in _MODELS.copy()), key=lambda row: row["name"]),
         "gpu": process_gpu(),
         "at": time.time(),
     }
