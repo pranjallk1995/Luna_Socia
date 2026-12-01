@@ -107,6 +107,11 @@ class Sessions:
         return user
 
 
+def optional_id(value: Any) -> int | None:
+    """A form field's id, or None when it is blank; ValueError when it is not a number."""
+    return int(value) if value else None
+
+
 def download_name(image: dict[str, Any], suffix: str) -> str:
     """A downloaded picture's file name: "luna-2026-11-11-1615.png", or "photo-..." for the owner's photos."""
     sender = (image.get("companion_name") or "picture") if image.get("kind") == "generated" else "photo"
@@ -188,10 +193,10 @@ class SociaPages:
     def her_fields(self, body: dict[str, Any], current: dict[str, Any] | None) -> dict[str, Any] | str:
         """What a create or edit changes, checked; or what is wrong with it."""
         fields: dict[str, Any] = {}
+        name = " ".join(str(body.get("name") or "").split())[:SociaConfig.NAME_CHARS]
+        if ("name" in body or current is None) and not name:
+            return "Give her a name."
         if "name" in body or current is None:
-            name = " ".join(str(body.get("name") or "").split())[:SociaConfig.NAME_CHARS]
-            if not name:
-                return "Give her a name."
             fields["name"] = name
         if "persona" in body or current is None:
             if not isinstance(body.get("persona", {}), dict):
@@ -393,11 +398,9 @@ class SociaPages:
         photo, documents = attached
         try:
             companion_id = int(form.get("companion_id") or "")
-            chat_id = int(form["chat_id"]) if form.get("chat_id") else None
-            # One of your messages to answer again, after you edited it; what came after it goes.
-            resend = int(form["resend"]) if form.get("resend") else None
-            # An earlier message of this chat that yours answers, quoted above it.
-            reply_to = int(form["reply_to"]) if form.get("reply_to") else None
+            # resend: one of your messages to answer again, after you edited it; what came after it goes.
+            # reply_to: an earlier message of this chat that yours answers, quoted above it.
+            chat_id, resend, reply_to = (optional_id(form.get(key)) for key in ("chat_id", "resend", "reply_to"))
         except ValueError:
             return JSONResponse({"error": "companion_id, chat_id, resend and reply_to must be ids"}, 400)
         problem = await self.send_problem(chat_id, resend, reply_to, bool(text or photo or documents))
@@ -406,10 +409,8 @@ class SociaPages:
         row = await asyncio.to_thread(self.store.companion, companion_id)
         if row is None:
             return JSONResponse({"error": "That girlfriend was deleted."}, 404)
-        if chat_id is not None:
-            existing = await asyncio.to_thread(self.store.chat, chat_id)
-            if existing is None or existing["companion_id"] != companion_id:
-                return JSONResponse({"error": "That chat was deleted."}, 404)
+        if not await self.chat_is_hers(chat_id, companion_id):
+            return JSONResponse({"error": "That chat was deleted."}, 404)
         if self.conversation.turn.locked():
             return JSONResponse({"error": "She is still answering the last message."}, 409)
 
@@ -420,6 +421,13 @@ class SociaPages:
             return self.conversation.send(row, chat_id, text, photo or None, name, timezone, reply_to, documents)
 
         return self.stream_answer(row, answer)
+
+    async def chat_is_hers(self, chat_id: int | None, companion_id: int) -> bool:
+        """Whether the chat (a new one when None) still exists and is with her."""
+        if chat_id is None:
+            return True
+        existing = await asyncio.to_thread(self.store.chat, chat_id)
+        return existing is not None and existing["companion_id"] == companion_id
 
     @staticmethod
     async def attachments(form: Any) -> tuple[list[bytes], list[tuple[str, bytes]]] | Response:
