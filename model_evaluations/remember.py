@@ -59,6 +59,19 @@ def about(calls: list[dict]) -> list[str]:
     return found
 
 
+async def try_message(ollama: Ollama, prompt: str, expected: str, message: str) -> bool:
+    """Send one message and print whether she noted a fact about the right person."""
+    said, calls = "", []
+    async for piece in ollama.chat([{"role": "system", "content": prompt}, {"role": "user", "content": message}], TOOLS):
+        said += piece.get("text", "")
+        calls += piece.get("tool_calls", [])
+    facts = about(calls)
+    got = facts[0].split(":")[0] if facts else "none"
+    print(f"{expected:>4} {'ok ' if got == expected else 'XX '} {message[:45]:<45} | {'; '.join(facts) or '-'}"
+          f" | {' '.join(said.split())[:70]}", flush=True)
+    return got == expected
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeat", type=int, default=3)
@@ -82,16 +95,7 @@ async def main() -> None:
     score = Counter()
     for expected, message in MESSAGES:
         for _ in range(args.repeat):
-            said, calls = "", []
-            async for piece in ollama.chat([{"role": "system", "content": prompt},
-                                            {"role": "user", "content": message}], TOOLS):
-                said += piece.get("text", "")
-                calls += piece.get("tool_calls", [])
-            facts = about(calls)
-            got = facts[0].split(":")[0] if facts else "none"
-            score[(expected, got == expected)] += 1
-            print(f"{expected:>4} {'ok ' if got == expected else 'XX '} {message[:45]:<45} | {'; '.join(facts) or '-'}"
-                  f" | {' '.join(said.split())[:70]}", flush=True)
+            score[(expected, await try_message(ollama, prompt, expected, message))] += 1
     for expected in ("them", "me", "none"):
         right, total = score[(expected, True)], score[(expected, True)] + score[(expected, False)]
         print(f"{expected}: {right}/{total} right")

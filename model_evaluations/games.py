@@ -91,17 +91,21 @@ class Player:
                 "think": False, "options": {"num_ctx": self.config.context_tokens, "temperature": 0}}
         return (self.client.post(CHAT_PATH, json=body).json().get("message") or {}).get("content", "").strip()
 
-    def her(self, history: list[dict], notes: list[str]) -> str:
-        """Her reply as Socia would get it, with her notes and the note tool in the notes variant."""
+    def prompt_and_tools(self, notes: list[str]) -> tuple[str, list[dict]]:
+        """Her system prompt and tools in this variant: Socia's own, or the older ones with or without notes."""
         companion = {"name": "Luna", "persona": dict(DEFAULT_PERSONA)}
         product = self.variant.get("product")
         prompt = system_prompt(companion, OWNER, datetime(2026, 11, 13, 20, 30), notes="\n".join(notes) if product else "")
-        if notes and not product:
-            prompt += NOTES.format(notes="\n".join(f"- {n}" for n in notes))
         if product:
-            tools = TOOLS
-        else:
-            tools = [*OLD_TOOLS, NOTE_TOOL] if self.variant.get("notes") else OLD_TOOLS
+            return prompt, TOOLS
+        if notes:
+            prompt += NOTES.format(notes="\n".join(f"- {n}" for n in notes))
+        return prompt, [*OLD_TOOLS, NOTE_TOOL] if self.variant.get("notes") else OLD_TOOLS
+
+    def her(self, history: list[dict], notes: list[str]) -> str:
+        """Her reply as Socia would get it, with her notes and the note tool in the notes variant."""
+        product = self.variant.get("product")
+        prompt, tools = self.prompt_and_tools(notes)
         messages = [{"role": "system", "content": prompt},
                     *(with_secret_nudge(history, "\n".join(notes)) if product else history)]
         options = {"num_ctx": self.config.context_tokens, "temperature": self.config.temperature,
@@ -115,12 +119,7 @@ class Player:
             # Socia takes a note she wrote out as a call, and out of her text.
             calls += written_notes(text)
             text = without_written_pictures(text)
-        for call in calls:
-            arguments = call["function"].get("arguments") or {}
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments or "{}")
-            if str(arguments.get("text") or "").strip():
-                notes.append(str(arguments["text"]).strip())
+        notes += [note for note in map(note_text, calls) if note]
         if calls and not text:
             # She only wrote a note: let her say something, as Socia does after a tool.
             follow = [*messages, {"role": "assistant", "content": "", "tool_calls": calls},
@@ -129,6 +128,14 @@ class Player:
             body.pop("tools")
             text = ((self.client.post(CHAT_PATH, json=body).json().get("message") or {}).get("content") or "").strip()
         return text
+
+
+def note_text(call: dict) -> str:
+    """What a note call says, its arguments given as JSON text or as an object."""
+    arguments = call["function"].get("arguments") or {}
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments or "{}")
+    return str(arguments.get("text") or "").strip()
 
 
 def asked_twice(questions: list[str]) -> int:

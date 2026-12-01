@@ -97,8 +97,8 @@ def timestamp(value: Any) -> str | None:
         return None
 
 
-def chatgpt_messages(conversation: dict[str, Any]) -> list[dict[str, str]]:
-    """The conversation's main thread: from its current message back to the start."""
+def chatgpt_thread(conversation: dict[str, Any]) -> list[dict[str, Any] | None]:
+    """The messages from the conversation's current one back to the start, newest first."""
     mapping = conversation.get("mapping") or {}
     node_id = conversation.get("current_node")
     if node_id not in mapping:
@@ -111,18 +111,24 @@ def chatgpt_messages(conversation: dict[str, Any]) -> list[dict[str, str]]:
         node = mapping[node_id]
         chain.append(node.get("message"))
         node_id = node.get("parent")
-    messages = []
-    for message in reversed(chain):
-        if not message:
-            continue
-        role = (message.get("author") or {}).get("role")
-        content = message.get("content") or {}
-        if role not in ("user", "assistant") or content.get("content_type") not in ("text", "multimodal_text"):
-            continue
-        text = "\n".join(part for part in content.get("parts") or [] if isinstance(part, str)).strip()
-        if text:
-            messages.append({"role": role, "text": text})
-    return messages
+    return chain
+
+
+def chatgpt_text(message: dict[str, Any] | None) -> dict[str, str] | None:
+    """A message as {"role", "text"}, or None for a tool call, a system note, or an empty one."""
+    if not message:
+        return None
+    role = (message.get("author") or {}).get("role")
+    content = message.get("content") or {}
+    if role not in ("user", "assistant") or content.get("content_type") not in ("text", "multimodal_text"):
+        return None
+    text = "\n".join(part for part in content.get("parts") or [] if isinstance(part, str)).strip()
+    return {"role": role, "text": text} if text else None
+
+
+def chatgpt_messages(conversation: dict[str, Any]) -> list[dict[str, str]]:
+    """The conversation's main thread: from its current message back to the start."""
+    return [entry for entry in map(chatgpt_text, reversed(chatgpt_thread(conversation))) if entry]
 
 
 def claude_messages(conversation: dict[str, Any]) -> list[dict[str, str]]:
@@ -355,24 +361,28 @@ class MemoryReader:
         finally:
             self.busy = None
 
+    async def read_source(self, source: dict[str, Any]) -> None:
+        """Note the facts in one chat or imported conversation, merging them in every so often."""
+        self.busy = source["companion_id"]
+        if source["source"] == "socia":
+            her = await asyncio.to_thread(self.store.companion, source["companion_id"])
+            facts = await facts_about_them(self.ask, (her or {}).get("name") or "her", source["messages"])
+            await self.learn_about_her(source)
+        else:
+            words = their_words(source["messages"])
+            facts = fact_lines(await self.ask(READ_PROMPT.format(title=source["title"] or "untitled",
+                                                                 messages=words))) if words else []
+        await asyncio.to_thread(self.store.set_source_facts, source["id"], "\n".join(facts))
+        self.errors.pop(source["companion_id"], None)
+        # Merged every so often, so her memory grows while a big export is read.
+        pending = await asyncio.to_thread(self.store.unmerged_facts, source["companion_id"])
+        if sum(len(row["facts"]) for row in pending) >= self.MERGE_BATCH_CHARS:
+            await self.merge(source["companion_id"])
+
     async def work(self) -> bool:
         source = await asyncio.to_thread(self.store.unread_source)
         if source:
-            self.busy = source["companion_id"]
-            if source["source"] == "socia":
-                her = await asyncio.to_thread(self.store.companion, source["companion_id"])
-                facts = await facts_about_them(self.ask, (her or {}).get("name") or "her", source["messages"])
-                await self.learn_about_her(source)
-            else:
-                words = their_words(source["messages"])
-                facts = fact_lines(await self.ask(READ_PROMPT.format(title=source["title"] or "untitled",
-                                                                     messages=words))) if words else []
-            await asyncio.to_thread(self.store.set_source_facts, source["id"], "\n".join(facts))
-            self.errors.pop(source["companion_id"], None)
-            # Merged every so often, so her memory grows while a big export is read.
-            pending = await asyncio.to_thread(self.store.unmerged_facts, source["companion_id"])
-            if sum(len(row["facts"]) for row in pending) >= self.MERGE_BATCH_CHARS:
-                await self.merge(source["companion_id"])
+            await self.read_source(source)
             return True
         # Her chats, once quiet: the owner's new messages become a source like an imported chat.
         for chat in (await asyncio.to_thread(self.store.quiet_chats, self.CHAT_QUIET_SECONDS) if self.read_chats else []):

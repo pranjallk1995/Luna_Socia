@@ -54,6 +54,36 @@ def photos(folder: Path) -> list[tuple[Path, str]]:
             for path in sorted((folder / sub).iterdir()) if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
 
 
+def same_photos(folder: Path) -> dict[str, str]:
+    """same.txt's pairs: a test photo, and the reference picture it is a copy of."""
+    if not (folder / "same.txt").exists():
+        return {}
+    lines = (folder / "same.txt").read_text().splitlines()
+    return {parts[0]: parts[1] for parts in (line.split() for line in lines) if len(parts) >= 2}
+
+
+async def reply_to(ollama: Ollama, messages: list[dict]) -> str:
+    said = ""
+    async for piece in ollama.chat(messages, TOOLS, seeing=True):
+        said += piece.get("text", "")
+    return said
+
+
+def report(out: Path, records: list[dict], folder: Path) -> None:
+    print(f"\n{out.name}: does she say it is her?")
+    for kind in ("her", "other", "owner"):
+        rows = [r for r in records if r["kind"] == kind]
+        if rows:
+            counts = Counter(r["claims_her"] for r in rows)
+            print(f"  {kind:>5}: yes {counts['YES']}, no {counts['NO']}, unsure {counts['UNSURE']} of {len(rows)}")
+    print("Face recognition (best similarity to her pictures, per photo):")
+    for path, kind in photos(folder):
+        row = next(r for r in records if r["photo"] == f"{path.parent.name}/{path.name}")
+        scores = [m["similarity"] for m in row["matches"]]
+        print(f"  {kind:>5} {row['photo']:<24} {', '.join(f'{s:.2f}' for s in scores) or 'no face'}  {row['faces']}")
+    print("median reply", np.median([r["seconds"] for r in records]), "s")
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
@@ -73,10 +103,7 @@ async def main() -> None:
     prompt += socia_chat.SEEING.format(name=NAME)
     profile = base64.b64encode(socia_chat.seen_size(config.profile_path(her["id"]).read_bytes(),
                                                     SociaConfig.PHOTO_SEEN_SIDE // 2)).decode()
-    same = {}
-    if (args.folder / "same.txt").exists():
-        lines = (args.folder / "same.txt").read_text().splitlines()
-        same = {parts[0]: parts[1] for parts in (line.split() for line in lines) if len(parts) >= 2}
+    same = same_photos(args.folder)
     her_pictures = [config.profile_path(her["id"]), *config.references(her["id"])]
 
     records = []
@@ -93,9 +120,8 @@ async def main() -> None:
                 content = f"{question}\n[Pictures you see now: 1) your profile picture: this is you, your face; 2) {label}]"
                 messages = [{"role": "system", "content": prompt},
                             {"role": "user", "content": content, "images": [profile, seen]}]
-                start, said = time.monotonic(), ""
-                async for piece in ollama.chat(messages, TOOLS, seeing=True):
-                    said += piece.get("text", "")
+                start = time.monotonic()
+                said = await reply_to(ollama, messages)
                 records.append({"photo": f"{path.parent.name}/{path.name}", "kind": kind, "question": question,
                                 "round": round_, "faces": line, "matches": [m.__dict__ for m in matches],
                                 "reply": " ".join(said.split()), "seconds": round(time.monotonic() - start, 1)})
@@ -107,18 +133,7 @@ async def main() -> None:
     out = args.folder / ("self_recognition_no_faces.jsonl" if args.no_faces else "self_recognition.jsonl")
     out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
 
-    print(f"\n{out.name}: does she say it is her?")
-    for kind in ("her", "other", "owner"):
-        rows = [r for r in records if r["kind"] == kind]
-        if rows:
-            counts = Counter(r["claims_her"] for r in rows)
-            print(f"  {kind:>5}: yes {counts['YES']}, no {counts['NO']}, unsure {counts['UNSURE']} of {len(rows)}")
-    print("Face recognition (best similarity to her pictures, per photo):")
-    for path, kind in photos(args.folder):
-        row = next(r for r in records if r["photo"] == f"{path.parent.name}/{path.name}")
-        scores = [m["similarity"] for m in row["matches"]]
-        print(f"  {kind:>5} {row['photo']:<24} {', '.join(f'{s:.2f}' for s in scores) or 'no face'}  {row['faces']}")
-    print("median reply", np.median([r["seconds"] for r in records]), "s")
+    report(out, records, args.folder)
 
 
 if __name__ == "__main__":
