@@ -1719,14 +1719,14 @@ class GateTests(unittest.TestCase):
         client = self.owner()
         her = self.store.create_companion("Luna", {}, "af_heart")
         conversation = next(r.endpoint for r in client.app.routes if getattr(r, "path", "") == "/api/send")
-        cells = dict(zip(conversation.__code__.co_freevars, (c.cell_contents for c in conversation.__closure__)))
+        pages = conversation.__self__  # the route's handler is a method of the app's pages
         keepalive, web.KEEPALIVE_SECONDS = web.KEEPALIVE_SECONDS, 0.05
         try:
-            cells["conversation"].send = slow
+            pages.conversation.send = slow
             body = client.post("/api/send", data={"text": "a picture?", "companion_id": str(her["id"])}).text
             self.assertIn(": still here", body)
             self.assertTrue(body.endswith('data: {"type": "done"}\n\n'))
-            cells["conversation"].send = broken
+            pages.conversation.send = broken
             body = client.post("/api/send", data={"text": "again?", "companion_id": str(her["id"])}).text
             self.assertIn("Luna could not answer: camera fell", body)
         finally:
@@ -2184,8 +2184,7 @@ class MessageDeleteTests(unittest.TestCase):
         sent = self.store.add_message(self.chat["id"], "user", "hey")
         app = self.client.app
         conversation = next(r.endpoint for r in app.routes if getattr(r, "path", "") == "/api/send")
-        lock = conversation.__closure__  # the handler closes over the conversation
-        turn = next(c.cell_contents for c in lock if hasattr(c.cell_contents, "turn")).turn
+        turn = conversation.__self__.conversation.turn  # the handler is a method of the app's pages
 
         async def hold():
             async with turn:
