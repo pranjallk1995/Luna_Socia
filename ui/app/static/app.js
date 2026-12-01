@@ -18,6 +18,12 @@ const LABELS = {
   language: { match: "Same as yours", english: "English", hinglish: "Hinglish", hindi: "Hindi (Devanagari)" },
 };
 
+// Starts an async task without waiting for it. Each task shows its own errors on the page; anything it does not
+// catch is logged here instead of becoming an unhandled promise rejection.
+const background = (task) => {
+  Promise.resolve(task).catch((error) => console.error(error));
+};
+
 function stored(key, fallback) {
   try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
 }
@@ -112,7 +118,7 @@ async function route() {
 }
 
 function go(hash) {
-  if (location.hash === hash || (hash === "" && !location.hash)) route();
+  if (location.hash === hash || (hash === "" && !location.hash)) background(route());
   else location.hash = hash;
 }
 
@@ -397,7 +403,7 @@ async function saveEditor(event) {
           ? "She already has every chat in that export."
           : "That export has no chats with messages from you.");
         her = (await json(herApi(her.id))).companion;
-        openEditor(her);
+        background(openEditor(her));
         return;
       }
     }
@@ -474,7 +480,7 @@ function wireEditor() {
     if (!draft.her || !confirm("Delete the chats you imported? What she already remembers stays until you edit it.")) return;
     try {
       await json(`${herApi(draft.her.id)}/memory/imports`, { method: "DELETE" });
-      openEditor((await json(herApi(draft.her.id))).companion);
+      background(openEditor((await json(herApi(draft.her.id))).companion));
     } catch (error) {
       editorError(error.message);
     }
@@ -491,8 +497,8 @@ async function openHer(her, chatId) {
   text.placeholder = `Message ${her.name}`;
   $("profile-open").setAttribute("aria-label", `${her.name}'s profile picture`);
   drawAbout(her);
-  loadProfile();
-  drawSwitcher();
+  background(loadProfile());
+  background(drawSwitcher());
   const chats = await loadChats();
   openChat(chats.find((chat) => chat.id === chatId) ?? chats[0] ?? null);
 }
@@ -534,7 +540,7 @@ function openSidebar() {
   $("sidebar").classList.add("sc-open");
   $("sidebar-backdrop").hidden = false;
   $("chats-open").setAttribute("aria-expanded", "true");
-  loadChats();
+  background(loadChats());
 }
 function closeSidebar() {
   $("sidebar").classList.remove("sc-open");
@@ -673,7 +679,7 @@ function messageElement(message) {
     // A double tap on what she said or sent puts a heart on it, or takes it off, as on a phone.
     element.addEventListener("dblclick", (event) => {
       if (event.target.closest(".sc-meta, .sc-meta-action, .sc-reactions, .sc-quote")) return;
-      react(message.id, element.dataset.reaction === REACTIONS()[0] ? null : REACTIONS()[0]);
+      background(react(message.id, element.dataset.reaction === REACTIONS()[0] ? null : REACTIONS()[0]));
     });
   }
   if (message.id) swipeToReply(element, message);
@@ -887,11 +893,11 @@ function editMessage(message, item) {
     }
     item.replaceWith(messageElement((await reply.json()).message));
     later.forEach((next) => next.remove());
-    resend(message.id);
+    background(resend(message.id));
   };
   box.addEventListener("input", fit);
   box.addEventListener("keydown", (event) => {
-    if (entersSend(event)) { event.preventDefault(); done(); }
+    if (entersSend(event)) { event.preventDefault(); background(done()); }
     if (event.key === "Escape") { event.preventDefault(); close(); }
   });
   save.addEventListener("click", done);
@@ -1182,7 +1188,7 @@ function openChat(chat) {
   $("older").hidden = true;
   $("empty").textContent = `A new chat with ${state.her.name}. Say hi.`;
   $("empty").hidden = Boolean(chat);
-  if (chat) loadMessages();
+  if (chat) background(loadMessages());
   closeSidebar();
   text.focus();
 }
@@ -1255,7 +1261,7 @@ async function renameChat(chat) {
   if (!reply.ok) return;
   const { chat: renamed } = await reply.json();
   if (state.chat?.id === renamed.id) showChat(renamed);
-  loadChats();
+  background(loadChats());
 }
 
 async function deleteChat(chat) {
@@ -1270,7 +1276,7 @@ async function deleteChat(chat) {
     const chats = await loadChats();
     openChat(chats[0] ?? null);
   } else {
-    loadChats();
+    background(loadChats());
   }
 }
 
@@ -1371,7 +1377,7 @@ function handle(event, reply) {
       const finished = messageElement(event.message);
       reply.element.querySelectorAll(".sc-error").forEach((error) => finished.append(error));
       reply.element.replaceWith(finished);
-      if (state.voice && event.message.content) speak(event.message.id);
+      if (state.voice && event.message.content) background(speak(event.message.id));
       break;
     }
   }
@@ -1432,7 +1438,7 @@ async function send(words) {
     $("send").disabled = false;
     setPresence("online");
     text.focus();
-    loadChats();
+    background(loadChats());
   }
 }
 
@@ -1475,7 +1481,7 @@ async function resend(id) {
     state.sending = false;
     $("send").disabled = false;
     setPresence("online");
-    loadChats();
+    background(loadChats());
   }
 }
 
@@ -1646,7 +1652,7 @@ function wireSpeakers() {
     store("socia.speaker", id);
     // What is playing moves over at once.
     for (const audio of [playing, sample?.audio]) if (audio) audio.setSinkId(id).catch(() => {});
-    drawSpeakers();
+    background(drawSpeakers());
   });
   $("speaker-find").addEventListener("click", async () => {
     try {
@@ -1656,9 +1662,9 @@ function wireSpeakers() {
       $("speaker-note").textContent = "Without the microphone, your browser keeps its speakers' names hidden.";
       return;
     }
-    drawSpeakers();
+    background(drawSpeakers());
   });
-  navigator.mediaDevices.addEventListener?.("devicechange", () => { if ($("me").open) drawSpeakers(); });
+  navigator.mediaDevices.addEventListener?.("devicechange", () => { if ($("me").open) background(drawSpeakers()); });
 }
 
 async function toggleRecording() {
@@ -1688,7 +1694,7 @@ async function toggleRecording() {
     const reply = await fetch("/api/transcribe", { method: "POST", body: new Blob(chunks, { type: recorder.mimeType }) });
     const answer = await reply.json().catch(() => ({}));
     setPresence("online");
-    if (answer.text) send(answer.text);
+    if (answer.text) background(send(answer.text));
     else setPresence(answer.error || "didn't catch that");
   };
   recorder.start();
@@ -1908,7 +1914,7 @@ async function loadReferences(note) {
     remove.addEventListener("click", async () => {
       if (!confirm("Stop using this picture of her?")) return;
       await fetch(reference.url, { method: "DELETE" });
-      loadReferences();
+      background(loadReferences());
     });
     const promote = document.createElement("button");
     promote.type = "button";
@@ -1922,10 +1928,10 @@ async function loadReferences(note) {
       const reply = await fetch(`${reference.url}/profile`, { method: "POST" }).catch(() => null);
       $("profile-note").textContent = reply?.ok ? "Her profile picture is changed." : "That did not work.";
       if (!reply?.ok) return;
-      loadProfile();
-      loadReferences();
+      background(loadProfile());
+      background(loadReferences());
       state.companions = [];
-      drawSwitcher();
+      background(drawSwitcher());
     });
     item.append(image, promote, remove);
     return item;
@@ -1952,7 +1958,7 @@ async function loadOwnerPhotos(note) {
     remove.addEventListener("click", async () => {
       if (!confirm("Stop using this photo of you?")) return;
       await fetch(photo.url, { method: "DELETE" });
-      loadOwnerPhotos();
+      background(loadOwnerPhotos());
     });
     const promote = document.createElement("button");
     promote.type = "button";
@@ -1965,8 +1971,8 @@ async function loadOwnerPhotos(note) {
       const reply = await fetch(`${photo.url}/profile`, { method: "POST" }).catch(() => null);
       $("me-picture-note").textContent = reply?.ok ? "Your picture is changed." : "That did not work.";
       if (!reply?.ok) return;
-      loadMe();
-      loadOwnerPhotos();
+      background(loadMe());
+      background(loadOwnerPhotos());
     });
     item.append(image, promote, remove);
     return item;
@@ -2008,12 +2014,12 @@ function wireMe() {
   const dialog = $("me");
   document.querySelectorAll("[data-me]").forEach((button) => button.addEventListener("click", () => {
     $("me-note").textContent = "";
-    loadMe();
-    loadOwnerPhotos();
+    background(loadMe());
+    background(loadOwnerPhotos());
     // The settings for the whole app are yours: the speaker, your Luna apps, and the models.
-    loadStatus();
-    showApps();
-    drawSpeakers();
+    background(loadStatus());
+    background(showApps());
+    background(drawSpeakers());
     dialog.showModal();
   }));
   $("me-save").addEventListener("click", async () => {
@@ -2021,7 +2027,7 @@ function wireMe() {
       method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: $("me-name").value, about: $("me-about").value }),
     }).catch(() => null);
-    loadMe(reply?.ok ? "Saved. She reads it from her next reply." : "That could not be saved.");
+    background(loadMe(reply?.ok ? "Saved. She reads it from her next reply." : "That could not be saved."));
   });
   $("me-picture-file").addEventListener("change", async () => {
     const file = $("me-picture-file").files[0];
@@ -2033,12 +2039,12 @@ function wireMe() {
     const reply = await fetch("/api/owner/picture", { method: "POST", body: form }).catch(() => null);
     const answer = await reply?.json().catch(() => ({})) || {};
     $("me-picture-file").value = "";
-    loadMe(reply?.ok ? answer.note || "Saved." : answer.error || "That picture could not be saved.");
+    background(loadMe(reply?.ok ? answer.note || "Saved." : answer.error || "That picture could not be saved."));
   });
   $("me-picture-remove").addEventListener("click", async () => {
     if (!confirm("Remove your picture?")) return;
     await fetch("/api/owner/picture", { method: "DELETE" }).catch(() => null);
-    loadMe("Removed.");
+    background(loadMe("Removed."));
   });
 }
 
@@ -2054,10 +2060,10 @@ async function loadStatus() {
 }
 
 function wire() {
-  $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
+  $("composer").addEventListener("submit", (event) => { event.preventDefault(); background(send()); });
   text.addEventListener("input", () => { resize(); saveDraft(); });
   text.addEventListener("keydown", (event) => {
-    if (entersSend(event)) { event.preventDefault(); send(); }
+    if (entersSend(event)) { event.preventDefault(); background(send()); }
     if (event.key === "Escape" && state.replyTo) { event.preventDefault(); clearReply(); }
   });
   $("replying-cancel").addEventListener("click", () => { clearReply(); text.focus(); });
@@ -2096,7 +2102,7 @@ function wire() {
   });
 
   const menu = $("menu");
-  const openMenu = () => { loadReferences(); menu.showModal(); };
+  const openMenu = () => { background(loadReferences()); menu.showModal(); };
   wireSpeakers();
   $("owner-photos-file").addEventListener("change", async () => {
     const files = [...$("owner-photos-file").files];
@@ -2107,7 +2113,7 @@ function wire() {
     const reply = await fetch("/api/owner/photos", { method: "POST", body: form });
     const answer = await reply.json().catch(() => ({}));
     $("owner-photos-file").value = "";
-    loadOwnerPhotos(reply.ok ? answer.note || "" : answer.error || "Those photos could not be saved.");
+    background(loadOwnerPhotos(reply.ok ? answer.note || "" : answer.error || "Those photos could not be saved."));
   });
   $("references-file").addEventListener("change", async () => {
     const files = [...$("references-file").files];
@@ -2118,7 +2124,7 @@ function wire() {
     const reply = await fetch(`${herApi()}/references`, { method: "POST", body: form });
     const answer = await reply.json().catch(() => ({}));
     $("references-file").value = "";
-    loadReferences(reply.ok ? "" : answer.error || "Those pictures could not be saved.");
+    background(loadReferences(reply.ok ? "" : answer.error || "Those pictures could not be saved."));
   });
   $("profile-open").addEventListener("click", openMenu);
   $("about-settings").addEventListener("click", openMenu);
@@ -2135,9 +2141,9 @@ function wire() {
     const reply = await fetch(`${herApi()}/profile`, { method: "POST", body: form });
     $("profile-note").textContent = reply.ok ? "Saved." : "That picture could not be saved.";
     if (reply.ok) {
-      loadProfile();
+      background(loadProfile());
       state.companions = [];
-      drawSwitcher();
+      background(drawSwitcher());
     }
   });
   $("delete-chat").addEventListener("click", async () => {
@@ -2162,7 +2168,7 @@ function wire() {
 
   wireEditor();
   // A fresh list of them whenever the view changes, so cards and the switcher stay current.
-  window.addEventListener("hashchange", () => { state.companions = []; route(); });
+  window.addEventListener("hashchange", () => { state.companions = []; background(route()); });
 }
 
 /* Her phone: the owner's Luna apps, which she can use once they are connected. */
@@ -2207,7 +2213,7 @@ async function toggleApps(event) {
   }
   if (!confirm("Disconnect your Luna apps? She will no longer be able to use them.")) return;
   await fetch("/api/apps", { method: "DELETE" });
-  showApps();
+  background(showApps());
 }
 
 $("apps").addEventListener("click", toggleApps);
@@ -2215,6 +2221,6 @@ $("apps-menu-toggle").addEventListener("click", toggleApps);
 
 wire();
 wireMe();
-route();
-showApps();
-loadMe();
+background(route());
+background(showApps());
+background(loadMe());
