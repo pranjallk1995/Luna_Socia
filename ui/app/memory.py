@@ -22,6 +22,8 @@ from typing import Any
 
 from app.config import SociaConfig
 
+NOT_AN_EXPORT = "That file is not a ChatGPT or Claude export."
+
 logger = logging.getLogger("socia.memory")
 
 
@@ -166,9 +168,9 @@ def parse_export(data: bytes) -> tuple[str, list[dict[str, Any]]]:
     try:
         items = json.loads(conversations_json(data))
     except (UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile) as error:
-        raise ExportError("That file is not a ChatGPT or Claude export.") from error
+        raise ExportError(NOT_AN_EXPORT) from error
     if not isinstance(items, list):
-        raise ExportError("That file is not a ChatGPT or Claude export.")
+        raise ExportError(NOT_AN_EXPORT)
     items = [item for item in items if isinstance(item, dict)]
     if any("mapping" in item for item in items):
         source = "chatgpt"
@@ -177,7 +179,7 @@ def parse_export(data: bytes) -> tuple[str, list[dict[str, Any]]]:
     elif not items:
         raise ExportError("That export has no conversations.")
     else:
-        raise ExportError("That file is not a ChatGPT or Claude export.")
+        raise ExportError(NOT_AN_EXPORT)
     conversations = []
     for number, item in enumerate(items):
         if source == "chatgpt":

@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import itertools
 import json
 import time
 from collections import Counter
@@ -114,18 +115,17 @@ async def main() -> None:
         matches = faces.who(data, people)
         line = "" if args.no_faces else faces_line(matches, her["name"], NAME)
         seen = base64.b64encode(socia_chat.seen_size(data, SociaConfig.PHOTO_SEEN_SIDE)).decode()
-        for question in QUESTIONS:
-            for round_ in range(args.repeat):
-                label = f'the photo {NAME} sent just now with "{question}"' + (f". {line}" if line else "")
-                content = f"{question}\n[Pictures you see now: 1) your profile picture: this is you, your face; 2) {label}]"
-                messages = [{"role": "system", "content": prompt},
-                            {"role": "user", "content": content, "images": [profile, seen]}]
-                start = time.monotonic()
-                said = await reply_to(ollama, messages)
-                records.append({"photo": f"{path.parent.name}/{path.name}", "kind": kind, "question": question,
-                                "round": round_, "faces": line, "matches": [m.__dict__ for m in matches],
-                                "reply": " ".join(said.split()), "seconds": round(time.monotonic() - start, 1)})
-                print(records[-1]["photo"], question, "|", records[-1]["reply"][:100], flush=True)
+        for question, round_ in itertools.product(QUESTIONS, range(args.repeat)):
+            label = f'the photo {NAME} sent just now with "{question}"' + (f". {line}" if line else "")
+            content = f"{question}\n[Pictures you see now: 1) your profile picture: this is you, your face; 2) {label}]"
+            messages = [{"role": "system", "content": prompt},
+                        {"role": "user", "content": content, "images": [profile, seen]}]
+            start = time.monotonic()
+            said = await reply_to(ollama, messages)
+            records.append({"photo": f"{path.parent.name}/{path.name}", "kind": kind, "question": question,
+                            "round": round_, "faces": line, "matches": [m.__dict__ for m in matches],
+                            "reply": " ".join(said.split()), "seconds": round(time.monotonic() - start, 1)})
+            print(records[-1]["photo"], question, "|", records[-1]["reply"][:100], flush=True)
     for record in records:
         answer = await ollama.complete(JUDGE.format(question=record["question"], reply=record["reply"] or "(no words)"))
         record["claims_her"] = next((w for w in ("YES", "NO", "UNSURE") if w in answer.upper()), "UNSURE")

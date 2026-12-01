@@ -11,6 +11,9 @@ import httpx
 
 from app.config import SociaConfig
 
+GENERATE_PATH = "/api/generate"
+CHAT_PATH = "/api/chat"
+
 # Socia names itself to the monitor, which shows each call under its app.
 APP_HEADER = {"X-Luna-App": "socia"}
 PHOTO_PROMPT = ("Describe this photo for someone who cannot see it, in 2-4 sentences: who or what is in it (say "
@@ -49,7 +52,7 @@ class Ollama:
         }
         if tools:
             body["tools"] = tools
-        async with self.client.stream("POST", "/api/chat", json=body) as response:
+        async with self.client.stream("POST", CHAT_PATH, json=body) as response:
             if response.status_code != 200:
                 raise httpx.HTTPStatusError(f"Ollama answered {response.status_code}: {(await response.aread())[:300]!r}",
                                             request=response.request, response=response)
@@ -75,7 +78,7 @@ class Ollama:
 
         It uses her context size, so Ollama keeps the resident model loaded instead of reloading it.
         """
-        reply = await self.client.post("/api/chat", json={
+        reply = await self.client.post(CHAT_PATH, json={
             "model": self.config.chat_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
@@ -88,7 +91,7 @@ class Ollama:
 
     async def describe_photo(self, image: bytes, prompt: str = PHOTO_PROMPT) -> str:
         """What is in a photo, from the vision model, for Luna to react to."""
-        reply = await self.client.post("/api/chat", json={
+        reply = await self.client.post(CHAT_PATH, json={
             "model": self.config.vision_model,
             "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(image).decode()]}],
             "stream": False,
@@ -100,15 +103,15 @@ class Ollama:
 
     async def to_vision(self) -> None:
         """Start loading the vision model at its context, so it swaps in while the pictures are got ready."""
-        reply = await self.client.post("/api/generate", json={
+        reply = await self.client.post(GENERATE_PATH, json={
             "model": self.config.vision_model, "options": {"num_ctx": self.config.vision_context_tokens}})
         reply.raise_for_status()
 
     async def back_to_chat(self) -> None:
         """After she looked at photos: the vision model leaves the GPU and her chat model comes back,
         so her next text reply does not wait for the reload."""
-        await self.client.post("/api/generate", json={"model": self.config.vision_model, "keep_alive": 0})
-        reply = await self.client.post("/api/generate", json={
+        await self.client.post(GENERATE_PATH, json={"model": self.config.vision_model, "keep_alive": 0})
+        reply = await self.client.post(GENERATE_PATH, json={
             "model": self.config.chat_model, "options": {"num_ctx": self.config.context_tokens}})
         reply.raise_for_status()
 

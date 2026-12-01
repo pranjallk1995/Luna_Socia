@@ -41,6 +41,14 @@ from app.store import SociaStore
 from app.visia import HiddenVault, VisiaError, picture_name, picture_tags
 from app.voice import SAMPLE, Voice
 
+IMMUTABLE = "private, max-age=31536000, immutable"
+NO_PICTURE_OF_YOU = "No picture of you yet."
+NO_PROFILE_PICTURE = "She has no profile picture yet."
+CHOOSE_A_PICTURE = "Choose a picture."
+NO_SUCH_MESSAGE = "no such message"
+STILL_ANSWERING = "She is still answering."
+NO_SUCH_CHAT = "no such chat"
+
 logger = logging.getLogger("socia")
 # While she takes a picture nothing else is sent; a comment this often keeps tunnels and phones connected.
 KEEPALIVE_SECONDS = 15
@@ -189,9 +197,9 @@ class SociaPages:
             if not isinstance(body.get("persona", {}), dict):
                 return "persona must be an object."
             fields["persona"] = clean_persona(body.get("persona") or {}, current and current.get("persona"))
+        if "voice" in body and body["voice"] not in VOICE_IDS:
+            return "Choose one of her voices."
         if "voice" in body:
-            if body["voice"] not in VOICE_IDS:
-                return "Choose one of her voices."
             fields["voice"] = body["voice"]
         if "memory" in body:
             fields["memory"] = str(body.get("memory") or "").strip()[:SociaConfig.MEMORY_CHARS]
@@ -243,7 +251,7 @@ class SociaPages:
             return row
         if request.method == "DELETE":
             if self.conversation.turn.locked():
-                return JSONResponse({"error": "She is still answering."}, 409)
+                return JSONResponse({"error": STILL_ANSWERING}, 409)
             files = await asyncio.to_thread(self.store.delete_companion, row["id"])
             for file in files or []:
                 (self.config.images_dir / file).unlink(missing_ok=True)
@@ -274,27 +282,28 @@ class SociaPages:
             return user
         chat_id = request.path_params["chat_id"]
         if request.method == "DELETE":
-            if self.conversation.turn.locked():
-                return JSONResponse({"error": "She is still answering."}, 409)
-            files = await asyncio.to_thread(self.store.delete_chat, chat_id)
-            if files is None:
-                return JSONResponse({"error": "no such chat"}, 404)
-            for file in files:
-                (self.config.images_dir / file).unlink(missing_ok=True)
-            return JSONResponse({"deleted": True})
+            return await self.delete_chat(chat_id)
         if request.method == "PATCH":
             body = await request.json()
             title = " ".join(str(body.get("title") or "").split())[:SociaConfig.CHAT_TITLE_CHARS]
             if not title:
                 return JSONResponse({"error": "Give the chat a name."}, 400)
             row = await asyncio.to_thread(self.store.rename_chat, chat_id, title)
-            if row is None:
-                return JSONResponse({"error": "no such chat"}, 404)
         else:
             row = await asyncio.to_thread(self.store.chat, chat_id)
-            if row is None:
-                return JSONResponse({"error": "no such chat"}, 404)
+        if row is None:
+            return JSONResponse({"error": NO_SUCH_CHAT}, 404)
         return JSONResponse({"chat": serialize_chat(row)})
+
+    async def delete_chat(self, chat_id: int) -> Response:
+        if self.conversation.turn.locked():
+            return JSONResponse({"error": STILL_ANSWERING}, 409)
+        files = await asyncio.to_thread(self.store.delete_chat, chat_id)
+        if files is None:
+            return JSONResponse({"error": NO_SUCH_CHAT}, 404)
+        for file in files:
+            (self.config.images_dir / file).unlink(missing_ok=True)
+        return JSONResponse({"deleted": True})
 
     async def messages(self, request: Request) -> Response:
         user = await self.owner(request)
@@ -306,7 +315,7 @@ class SociaPages:
         except ValueError:
             return JSONResponse({"error": "before must be a message id"}, 400)
         if await asyncio.to_thread(self.store.chat, chat_id) is None:
-            return JSONResponse({"error": "no such chat"}, 404)
+            return JSONResponse({"error": NO_SUCH_CHAT}, 404)
         rows = await asyncio.to_thread(self.store.recent, chat_id, SociaConfig.MESSAGES_PAGE, before)
         return JSONResponse({"messages": [serialize(row) for row in rows], "page": SociaConfig.MESSAGES_PAGE})
 
@@ -316,13 +325,13 @@ class SociaPages:
         if isinstance(user, Response):
             return user
         if self.conversation.turn.locked():
-            return JSONResponse({"error": "She is still answering."}, 409)
+            return JSONResponse({"error": STILL_ANSWERING}, 409)
         if request.method == "PUT":
             return await self.edit_message(request)
         # Forgotten with its photo or picture; she no longer sees it either.
         files = await asyncio.to_thread(self.store.delete_message, request.path_params["message_id"])
         if files is None:
-            return JSONResponse({"error": "no such message"}, 404)
+            return JSONResponse({"error": NO_SUCH_MESSAGE}, 404)
         for file in files:
             (self.config.images_dir / file).unlink(missing_ok=True)
         return JSONResponse({"deleted": True})
@@ -335,7 +344,7 @@ class SociaPages:
             return JSONResponse({"error": "Say something, or delete the message."}, 400)
         found = await asyncio.to_thread(self.store.message, request.path_params["message_id"])
         if found is None:
-            return JSONResponse({"error": "no such message"}, 404)
+            return JSONResponse({"error": NO_SUCH_MESSAGE}, 404)
         if found["role"] != "user":
             return JSONResponse({"error": "Only your own messages can be edited."}, 400)
         if not found["content"]:
@@ -366,7 +375,7 @@ class SociaPages:
             return JSONResponse({"error": f"React with one of {' '.join(REACTIONS)}."}, 400)
         message = await asyncio.to_thread(self.store.message, request.path_params["message_id"])
         if message is None:
-            return JSONResponse({"error": "no such message"}, 404)
+            return JSONResponse({"error": NO_SUCH_MESSAGE}, 404)
         if message["role"] != "luna":
             return JSONResponse({"error": "Only her messages take your reactions."}, 400)
         row = await asyncio.to_thread(self.store.set_reaction, message["id"], reaction)
@@ -378,6 +387,43 @@ class SociaPages:
             return user
         form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
         text = str(form.get("text") or "").strip()
+        attached = await self.attachments(form)
+        if isinstance(attached, Response):
+            return attached
+        photo, documents = attached
+        try:
+            companion_id = int(form.get("companion_id") or "")
+            chat_id = int(form["chat_id"]) if form.get("chat_id") else None
+            # One of your messages to answer again, after you edited it; what came after it goes.
+            resend = int(form["resend"]) if form.get("resend") else None
+            # An earlier message of this chat that yours answers, quoted above it.
+            reply_to = int(form["reply_to"]) if form.get("reply_to") else None
+        except ValueError:
+            return JSONResponse({"error": "companion_id, chat_id, resend and reply_to must be ids"}, 400)
+        problem = await self.send_problem(chat_id, resend, reply_to, bool(text or photo or documents))
+        if problem is not None:
+            return problem
+        row = await asyncio.to_thread(self.store.companion, companion_id)
+        if row is None:
+            return JSONResponse({"error": "That girlfriend was deleted."}, 404)
+        if chat_id is not None:
+            existing = await asyncio.to_thread(self.store.chat, chat_id)
+            if existing is None or existing["companion_id"] != companion_id:
+                return JSONResponse({"error": "That chat was deleted."}, 404)
+        if self.conversation.turn.locked():
+            return JSONResponse({"error": "She is still answering the last message."}, 409)
+
+        async def answer():
+            name, timezone = await self.owner_name(user), str(form.get("timezone") or "")
+            if resend is not None:
+                return self.conversation.resend(row, chat_id, resend, name, timezone)
+            return self.conversation.send(row, chat_id, text, photo or None, name, timezone, reply_to, documents)
+
+        return self.stream_answer(row, answer)
+
+    @staticmethod
+    async def attachments(form: Any) -> tuple[list[bytes], list[tuple[str, bytes]]] | Response:
+        """The photos and PDFs sent with a message, or the error when there are too many or one is not a PDF."""
         uploads = [u for u in form.getlist("photo") if hasattr(u, "read")]
         if len(uploads) > SociaConfig.PHOTOS_SEEN:
             return JSONResponse({"error": f"Send {SociaConfig.PHOTOS_SEEN} photos at most at once."}, 400)
@@ -389,15 +435,11 @@ class SociaPages:
         documents = [(upload.filename or "document.pdf", await upload.read()) for upload in sent_documents]
         if any(not is_pdf(data) for _, data in documents):
             return JSONResponse({"error": "Only PDF documents can be sent."}, 400)
-        try:
-            companion_id = int(form.get("companion_id") or "")
-            chat_id = int(form["chat_id"]) if form.get("chat_id") else None
-            # One of your messages to answer again, after you edited it; what came after it goes.
-            resend = int(form["resend"]) if form.get("resend") else None
-            # An earlier message of this chat that yours answers, quoted above it.
-            reply_to = int(form["reply_to"]) if form.get("reply_to") else None
-        except ValueError:
-            return JSONResponse({"error": "companion_id, chat_id, resend and reply_to must be ids"}, 400)
+        return photo, documents
+
+    async def send_problem(self, chat_id: int | None, resend: int | None, reply_to: int | None,
+                           has_content: bool) -> Response | None:
+        """Why a message cannot be sent: a quoted or resent message not in this chat, or nothing to send."""
         if reply_to is not None:
             quoted = await asyncio.to_thread(self.store.message, reply_to)
             if quoted is None or chat_id is None or quoted["chat_id"] != chat_id:
@@ -406,29 +448,21 @@ class SociaPages:
             again = await asyncio.to_thread(self.store.message, resend)
             if again is None or again["role"] != "user" or chat_id is None or again["chat_id"] != chat_id:
                 return JSONResponse({"error": "That message is not one of yours in this chat."}, 404)
-        elif not text and not photo and not documents:
+        elif not has_content:
             return JSONResponse({"error": "Say something or send a photo."}, 400)
-        row = await asyncio.to_thread(self.store.companion, companion_id)
-        if row is None:
-            return JSONResponse({"error": "That girlfriend was deleted."}, 404)
-        if chat_id is not None:
-            existing = await asyncio.to_thread(self.store.chat, chat_id)
-            if existing is None or existing["companion_id"] != companion_id:
-                return JSONResponse({"error": "That chat was deleted."}, 404)
-        if self.conversation.turn.locked():
-            return JSONResponse({"error": "She is still answering the last message."}, 409)
+        return None
 
-        # Her answer runs on its own, so a page that drops off (a phone losing signal mid-picture)
-        # does not cancel it: the picture and her reply are saved and appear when the chat reloads.
+    def stream_answer(self, row: dict[str, Any], answer) -> StreamingResponse:
+        """Her answer as server-sent events, kept alive while she works.
+
+        Her answer runs on its own, so a page that drops off (a phone losing signal mid-picture)
+        does not cancel it: the picture and her reply are saved and appear when the chat reloads.
+        """
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def reply() -> None:
             try:
-                answer = (self.conversation.resend(row, chat_id, resend, await self.owner_name(user), str(form.get("timezone") or ""))
-                          if resend is not None else
-                          self.conversation.send(row, chat_id, text, photo or None, await self.owner_name(user),
-                                            str(form.get("timezone") or ""), reply_to, documents))
-                async for event in answer:
+                async for event in await answer():
                     queue.put_nowait(event)
             except Exception as error:  # noqa: BLE001 - shown in the chat
                 logger.exception("Her answer failed")
@@ -466,7 +500,7 @@ class SociaPages:
             # Named for who sent it and when: "luna-2026-11-11-1615.png", or "photo-..." for yours.
             return FileResponse(path, filename=download_name(row, path.suffix),
                                 headers={"Cache-Control": "private, no-cache"})
-        return FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+        return FileResponse(path, headers={"Cache-Control": IMMUTABLE})
 
     async def document(self, request: Request) -> Response:
         """A document sent in the chat, opened in the browser under the name it was sent with."""
@@ -479,7 +513,7 @@ class SociaPages:
             return JSONResponse({"error": "no such document"}, 404)
         disposition = "attachment" if request.query_params.get("download") else "inline"
         return FileResponse(path, media_type="application/pdf", filename=row["title"], content_disposition_type=disposition,
-                            headers={"Cache-Control": "private, max-age=31536000, immutable"})
+                            headers={"Cache-Control": IMMUTABLE})
 
     async def keep_document(self, request: Request) -> Response:
         """Keep a document sent in the chat among your hidden documents in Luna Lexia, once."""
@@ -526,14 +560,14 @@ class SociaPages:
             form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
             upload = form.get("photo")
             if upload is None or not hasattr(upload, "read"):
-                return JSONResponse({"error": "Choose a picture."}, 400)
+                return JSONResponse({"error": CHOOSE_A_PICTURE}, 400)
             data = await asyncio.to_thread(normalized_photo, await upload.read())
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             await self.new_profile(row, path)
             return JSONResponse({"saved": True})
         if not path.exists():
-            return JSONResponse({"error": "She has no profile picture yet."}, 404)
+            return JSONResponse({"error": NO_PROFILE_PICTURE}, 404)
         return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     async def new_profile(self, row: dict[str, Any], path: Path) -> None:
@@ -570,7 +604,7 @@ class SociaPages:
             return row
         path = self.config.profile_path(row["id"])
         if not path.exists():
-            return JSONResponse({"error": "She has no profile picture yet."}, 404)
+            return JSONResponse({"error": NO_PROFILE_PICTURE}, 404)
         image = await asyncio.to_thread(Avatar(path).render)
         return Response(image, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
@@ -581,7 +615,7 @@ class SociaPages:
             return row
         path = self.config.profile_path(row["id"])
         if not path.exists():
-            return JSONResponse({"error": "She has no profile picture yet."}, 404)
+            return JSONResponse({"error": NO_PROFILE_PICTURE}, 404)
         avatar = Avatar(path)
         if request.method == "PUT":
             try:
@@ -604,7 +638,7 @@ class SociaPages:
             form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
             uploads = [u for u in form.getlist("photos") if hasattr(u, "read")]
             if not uploads:
-                return JSONResponse({"error": "Choose a picture."}, 400)
+                return JSONResponse({"error": CHOOSE_A_PICTURE}, 400)
             if len(self.config.references(companion_id)) + len(uploads) > SociaConfig.MAX_REFERENCES:
                 return JSONResponse({"error": f"She can have {SociaConfig.MAX_REFERENCES} other pictures at most."}, 400)
             folder.mkdir(parents=True, exist_ok=True)
@@ -628,7 +662,7 @@ class SociaPages:
         if request.method == "DELETE":
             path.unlink()
             return JSONResponse({"deleted": True})
-        return FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+        return FileResponse(path, headers={"Cache-Control": IMMUTABLE})
 
     async def owner_name(self, user: dict[str, Any]) -> str:
         """What she calls the owner: the name they chose, or their sign-in's first name."""
@@ -661,30 +695,38 @@ class SociaPages:
             return user
         path = self.config.owner_picture_path
         if request.method == "POST":
-            form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
-            upload = form.get("photo")
-            if upload is None or not hasattr(upload, "read"):
-                return JSONResponse({"error": "Choose a picture."}, 400)
-            data = await asyncio.to_thread(normalized_photo, await upload.read())
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            Avatar(path).reset()
-            note = ""
-            faces = self.conversation.faces
-            if faces is not None:
-                found, _ = await asyncio.to_thread(faces.read, data)
-                if not self.conversation.saw:
-                    await asyncio.to_thread(faces.unload)
-                if not found:
-                    note = "She could not find a face in it, so she will not know you by it in photos."
-            return JSONResponse({"saved": True, **({"note": note} if note else {})})
+            return await self.save_my_picture(request, path)
         if request.method == "DELETE":
             path.unlink(missing_ok=True)
             Avatar(path).reset()
             return JSONResponse({"deleted": True})
         if not path.exists():
-            return JSONResponse({"error": "No picture of you yet."}, 404)
+            return JSONResponse({"error": NO_PICTURE_OF_YOU}, 404)
         return FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    async def save_my_picture(self, request: Request, path: Path) -> Response:
+        form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
+        upload = form.get("photo")
+        if upload is None or not hasattr(upload, "read"):
+            return JSONResponse({"error": CHOOSE_A_PICTURE}, 400)
+        data = await asyncio.to_thread(normalized_photo, await upload.read())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        Avatar(path).reset()
+        found = await self.face_found(data)
+        if self.conversation.faces is not None and not self.conversation.saw:
+            await asyncio.to_thread(self.conversation.faces.unload)
+        if found:
+            return JSONResponse({"saved": True})
+        return JSONResponse({"saved": True, "note": "She could not find a face in it, so she will not know you by it in photos."})
+
+    async def face_found(self, data: bytes) -> bool:
+        """Whether face recognition finds a face in the photo (True when it is off)."""
+        faces = self.conversation.faces
+        if faces is None:
+            return True
+        found, _ = await asyncio.to_thread(faces.read, data)
+        return bool(found)
 
     async def my_avatar(self, request: Request) -> Response:
         user = await self.owner(request)
@@ -692,7 +734,7 @@ class SociaPages:
             return user
         path = self.config.owner_picture_path
         if not path.exists():
-            return JSONResponse({"error": "No picture of you yet."}, 404)
+            return JSONResponse({"error": NO_PICTURE_OF_YOU}, 404)
         image = await asyncio.to_thread(Avatar(path).render)
         return Response(image, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
@@ -703,7 +745,7 @@ class SociaPages:
             return user
         path = self.config.owner_picture_path
         if not path.exists():
-            return JSONResponse({"error": "No picture of you yet."}, 404)
+            return JSONResponse({"error": NO_PICTURE_OF_YOU}, 404)
         avatar = Avatar(path)
         if request.method == "PUT":
             try:
@@ -725,30 +767,30 @@ class SociaPages:
         if isinstance(user, Response):
             return user
         if request.method == "POST":
-            form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
-            uploads = [u for u in form.getlist("photos") if hasattr(u, "read")]
-            if not uploads:
-                return JSONResponse({"error": "Choose a photo."}, 400)
-            if len(self.config.owner_photos()) + len(uploads) > SociaConfig.MAX_OWNER_PHOTOS:
-                return JSONResponse({"error": f"Keep {SociaConfig.MAX_OWNER_PHOTOS} photos of you at most."}, 400)
-            folder = self.config.owner_photos_dir
-            folder.mkdir(parents=True, exist_ok=True)
-            skipped = 0
-            for upload in uploads:
-                data = await asyncio.to_thread(normalized_photo, await upload.read())
-                faces = self.conversation.faces
-                if faces is not None:
-                    found, _ = await asyncio.to_thread(faces.read, data)
-                    if not found:
-                        skipped += 1
-                        continue
-                (folder / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.jpg").write_bytes(data)
-            if self.conversation.faces is not None and not self.conversation.saw:
-                # Loaded only to check these photos: off the GPU again unless she is looking at a photo.
-                await asyncio.to_thread(self.conversation.faces.unload)
-            note = f"{skipped} of them had no face she could find, so they were not kept." if skipped else ""
-            return JSONResponse(self.owner_photos_json(note))
+            return await self.add_owner_photos(request)
         return JSONResponse(self.owner_photos_json())
+
+    async def add_owner_photos(self, request: Request) -> Response:
+        form = await request.form(max_part_size=SociaConfig.MAX_UPLOAD_BYTES)
+        uploads = [u for u in form.getlist("photos") if hasattr(u, "read")]
+        if not uploads:
+            return JSONResponse({"error": "Choose a photo."}, 400)
+        if len(self.config.owner_photos()) + len(uploads) > SociaConfig.MAX_OWNER_PHOTOS:
+            return JSONResponse({"error": f"Keep {SociaConfig.MAX_OWNER_PHOTOS} photos of you at most."}, 400)
+        folder = self.config.owner_photos_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        skipped = 0
+        for upload in uploads:
+            data = await asyncio.to_thread(normalized_photo, await upload.read())
+            if await self.face_found(data):
+                (folder / f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.jpg").write_bytes(data)
+            else:
+                skipped += 1
+        if self.conversation.faces is not None and not self.conversation.saw:
+            # Loaded only to check these photos: off the GPU again unless she is looking at a photo.
+            await asyncio.to_thread(self.conversation.faces.unload)
+        note = f"{skipped} of them had no face she could find, so they were not kept." if skipped else ""
+        return JSONResponse(self.owner_photos_json(note))
 
     async def owner_photo(self, request: Request) -> Response:
         user = await self.owner(request)
@@ -761,7 +803,7 @@ class SociaPages:
         if request.method == "DELETE":
             path.unlink()
             return JSONResponse({"deleted": True})
-        return FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+        return FileResponse(path, headers={"Cache-Control": IMMUTABLE})
 
     async def owner_photo_to_picture(self, request: Request) -> Response:
         """One of the owner's photos becomes their picture; their old picture becomes a photo in its place."""

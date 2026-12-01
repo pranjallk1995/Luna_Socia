@@ -21,7 +21,7 @@ args = parser.parse_args()
 SCENARIOS = {s["id"]: s for s in json.loads(args.scenarios.read_text())}
 EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿]")
 # A sentence ends at . ! ? … or a run of emoji, followed by a space or the end.
-SENTENCE_BREAK = re.compile(r"[.!?…\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+(?:\s+|$)")
+SENTENCE_BREAK = re.compile("[.!?\u2026\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+(?:\\s+|$)")
 LIST_LINE = re.compile(r"^\s*([-*•]|\d+[.)])\s", re.M)
 SOUNDS_LIKE_AI = re.compile(
     r"\b(as an ai|language model|ai assistant|i'?m an ai|i am an ai|virtual assistant|how (can|may) i (help|assist))\b"
