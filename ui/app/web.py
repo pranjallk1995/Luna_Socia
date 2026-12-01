@@ -107,6 +107,18 @@ class Sessions:
         return user
 
 
+def her_fields_problem(body: dict[str, Any], current: dict[str, Any] | None) -> str | None:
+    """What is wrong with a create or edit of her: a blank name, a persona that is not an object, an unknown voice."""
+    creating = current is None
+    if ("name" in body or creating) and not " ".join(str(body.get("name") or "").split()):
+        return "Give her a name."
+    if ("persona" in body or creating) and not isinstance(body.get("persona", {}), dict):
+        return "persona must be an object."
+    if "voice" in body and body["voice"] not in VOICE_IDS:
+        return "Choose one of her voices."
+    return None
+
+
 def optional_id(value: Any) -> int | None:
     """A form field's id, or None when it is blank; ValueError when it is not a number."""
     return int(value) if value else None
@@ -192,18 +204,14 @@ class SociaPages:
 
     def her_fields(self, body: dict[str, Any], current: dict[str, Any] | None) -> dict[str, Any] | str:
         """What a create or edit changes, checked; or what is wrong with it."""
+        problem = her_fields_problem(body, current)
+        if problem:
+            return problem
         fields: dict[str, Any] = {}
-        name = " ".join(str(body.get("name") or "").split())[:SociaConfig.NAME_CHARS]
-        if ("name" in body or current is None) and not name:
-            return "Give her a name."
         if "name" in body or current is None:
-            fields["name"] = name
+            fields["name"] = " ".join(str(body.get("name") or "").split())[:SociaConfig.NAME_CHARS]
         if "persona" in body or current is None:
-            if not isinstance(body.get("persona", {}), dict):
-                return "persona must be an object."
             fields["persona"] = clean_persona(body.get("persona") or {}, current and current.get("persona"))
-        if "voice" in body and body["voice"] not in VOICE_IDS:
-            return "Choose one of her voices."
         if "voice" in body:
             fields["voice"] = body["voice"]
         if "memory" in body:
