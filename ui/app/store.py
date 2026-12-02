@@ -223,6 +223,35 @@ def without_fact(text: str, about: str, fact: str) -> tuple[str, bool]:
     return "\n".join(line for line in lines if line.strip("- ")), True
 
 
+def with_line_replaced(memory: str, old: str, new: str) -> tuple[str, bool]:
+    """Her memory with the line ``old`` (matched ignoring case and its "- ") changed to ``new``, in its place; and
+    whether ``old`` was there. A correction keeps the fact where it was, so the list keeps its order."""
+    old, new = old.removeprefix("- ").strip(), "- " + new.removeprefix("- ").strip()
+    lines, found = [], False
+    for line in memory.splitlines():
+        if not found and line.removeprefix("- ").strip().casefold() == old.casefold():
+            lines.append(new)
+            found = True
+        else:
+            lines.append(line)
+    return "\n".join(lines), found
+
+
+def undone(memory: str, item: dict[str, Any]) -> tuple[str, bool]:
+    """Her memory with one change she made taken back: a correction turned back into the line it replaced, a line
+    she forgot put back at the end, or a fact she saved taken out; and whether the change was still there."""
+    fact = item.get("fact") or ""
+    if item.get("replaced"):
+        return with_line_replaced(memory, fact, item["replaced"])
+    if item.get("forgot"):
+        lines = [line for line in memory.splitlines() if line.strip()]
+        line = "- " + fact.removeprefix("- ").strip()
+        if line.casefold() in (existing.casefold() for existing in lines):
+            return memory, False
+        return "\n".join([*lines, line]), True
+    return without_fact(memory, "them", fact)
+
+
 MESSAGE_COLUMNS = """m.id, m.chat_id, m.role, m.content, m.image_id, m.photo_note, m.reaction, m.apps, m.created_at, m.edited_at, m.remembered,
                      i.kind AS image_kind, i.prompt AS image_prompt, i.file AS image_file, i.visia_hidden AS image_visia_hidden,
                      i.lexia_hidden AS image_lexia_hidden, m.document_id, d.title AS document_title,
@@ -356,6 +385,33 @@ class SociaStore:
             db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s",
                        ("\n".join(lines), companion_id))
             return True
+
+    def correct(self, companion_id: int, old: str, new: str) -> bool:
+        """Change a line of her memory to the fact that corrects it, in its place; False if the line is gone."""
+        with self.connect() as db, db.transaction():
+            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            if row is None:
+                return False
+            memory, found = with_line_replaced(row["memory"], old, new)
+            if found:
+                db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s", (memory, companion_id))
+                # The old line's embedding and sort go with it; recall embeds and sorts the new one.
+                db.execute("DELETE FROM memory_lines WHERE companion_id = %s AND lower(line) = lower(%s)",
+                           (companion_id, old.removeprefix("- ").strip()))
+            return found
+
+    def forget_line(self, companion_id: int, line: str) -> bool:
+        """Take one line out of her memory, as she was told it is wrong; False if it is not there."""
+        with self.connect() as db, db.transaction():
+            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            if row is None:
+                return False
+            memory, found = without_fact(row["memory"], "them", line)
+            if found:
+                db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s", (memory, companion_id))
+                db.execute("DELETE FROM memory_lines WHERE companion_id = %s AND lower(line) = lower(%s)",
+                           (companion_id, line.removeprefix("- ").strip()))
+            return found
 
     # Her memory, line by line (app/recall.py)
 
@@ -655,8 +711,9 @@ class SociaStore:
                               "WHERE m.id = %s", (message_id,)).fetchone()
 
     def forget_remembered(self, message_id: int, index: int) -> tuple[dict[str, Any], bool] | None:
-        """Take a fact she saved with this message back out of her memory or bio, and mark it forgotten there;
-        the message and whether the fact was still in her memory or bio, or None if there is no such fact."""
+        """Take back a change she made to her memory or bio with this message, and mark it forgotten there: a fact she
+        saved comes out, a correction goes back to the line it replaced, a line she forgot comes back. The message
+        and whether the change was still there, or None if there is no such change."""
         with self.connect() as db, db.transaction():
             row = db.execute("SELECT m.remembered, c.companion_id FROM messages m JOIN chats c ON c.id = m.chat_id "
                              "WHERE m.id = %s FOR UPDATE OF m", (message_id,)).fetchone()
@@ -668,7 +725,7 @@ class SociaStore:
                              (row["companion_id"],)).fetchone()
             found = False
             if her is not None and item.get("about") == "them":
-                memory, found = without_fact(her["memory"] or "", "them", item.get("fact") or "")
+                memory, found = undone(her["memory"] or "", item)
                 if found:
                     db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s",
                                (memory, row["companion_id"]))

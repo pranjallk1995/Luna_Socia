@@ -8,7 +8,8 @@ from pathlib import Path
 import httpx
 import numpy as np
 
-from app.chat import Conversation
+from app.chat import Conversation, serialize, written_remembers
+from app.store import undone, with_line_replaced
 from app.images import ImageService
 from app.ollama import Ollama
 from app.persona import DEFAULT_PERSONA
@@ -298,3 +299,151 @@ class EmbedderTests(unittest.TestCase):
             vectors = embedder.vectors(["a", "b"])
         self.assertEqual(asked, [("/api/embed", "socia", {"model": "qwen3-embedding:0.6b", "input": ["a", "b"]})])
         np.testing.assert_allclose(vectors, [[0.6, 0.8], [0.0, 1.0]])
+
+
+class CorrectionTests(unittest.TestCase):
+    """A fact that corrects a line replaces it, in its place; a fact that only sits beside it is added."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.config = config(Path(self.folder.name))
+        self.store = MemoryStore()
+        self.her = self.store.create_companion("Luna", dict(DEFAULT_PERSONA), "af_heart")
+        self.store.update_companion(self.her["id"], {"memory": "- They have a cat named Mini\n- They love rain"})
+        self.prompts = []
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def rememberer(self, fact="They have a cat named Bella", corrects=True, model=True):
+        async def complete(prompt):
+            self.prompts.append(prompt)
+            if prompt.startswith("Rewrite"):
+                return fact
+            if prompt.startswith("B is a line"):
+                return "YES" if corrects else "NO"
+            return "NO"
+
+        rememberer = Rememberer(self.config, self.store, complete if model else None, FakeEmbedder())
+        rememberer.neurons = neurons()
+        return rememberer
+
+    def memory(self):
+        return self.store.companion(self.her["id"])["memory"]
+
+    def turn(self, rememberer, message="no, my favourite girl is my cat Bella, not Mini"):
+        return asyncio.run(rememberer.after_turn(self.her["id"], "", message, "Oops, sorry! 🐱"))
+
+    def test_a_correction_replaces_the_wrong_line_in_its_place(self):
+        saved = self.turn(self.rememberer())
+        self.assertEqual([{key: item[key] for key in ("about", "fact", "replaced")} for item in saved],
+                         [{"about": "them", "fact": "They have a cat named Bella", "replaced": "They have a cat named Mini"}])
+        self.assertEqual(self.memory(), "- They have a cat named Bella\n- They love rain")
+        # Sameness is asked first; only a fact that is not the same is asked whether it corrects.
+        asked = [prompt.split("\n")[0][:10] for prompt in self.prompts if not prompt.startswith("Rewrite")]
+        self.assertEqual(asked, ["Do these t", "B is a lin"])
+
+    def test_a_fact_that_can_be_true_beside_it_is_added(self):
+        saved = self.turn(self.rememberer("They have a dog named Bella", corrects=False),
+                          "my favourite: my dog Bella")
+        self.assertNotIn("replaced", saved[0])
+        self.assertEqual(self.memory(), "- They have a cat named Mini\n- They love rain\n- They have a dog named Bella")
+
+    def test_imported_chats_and_her_bio_are_never_corrected(self):
+        rememberer = self.rememberer()
+        her = self.store.companion(self.her["id"])
+        self.assertEqual(asyncio.run(rememberer.new_facts(her, "you", ["They have a cat named Bella"])),
+                         ["They have a cat named Bella"])
+        self.assertEqual(asyncio.run(rememberer.placed(her, "her", ["She has a cat named Bella"])),
+                         [("She has a cat named Bella", None)])
+        self.assertFalse(any(prompt.startswith("B is a line") for prompt in self.prompts))
+
+    def test_without_her_chat_model_nothing_is_corrected(self):
+        # Closeness alone decides then: a near fact counts as one she has, a merely close one is added beside it.
+        her = self.store.companion(self.her["id"])
+        rememberer = self.rememberer(model=False)
+        self.assertEqual(asyncio.run(rememberer.placed(her, "you", ["They have a cat named Bella"])), [])
+        self.assertEqual(asyncio.run(rememberer.placed(her, "you", ["They have a dog named Bella"])),
+                         [("They have a dog named Bella", None)])
+
+    def test_two_corrections_in_a_row_each_replace_the_line_before(self):
+        her = self.store.companion(self.her["id"])
+        placed = asyncio.run(self.rememberer().placed(her, "you", ["They have a cat named Bella", "They have a cat named Coco"]))
+        self.assertEqual(placed, [("They have a cat named Bella", "They have a cat named Mini"),
+                                  ("They have a cat named Coco", "They have a cat named Bella")])
+
+    def test_the_line_to_forget_is_found_by_words_or_meaning(self):
+        rememberer = self.rememberer()
+        her = self.store.companion(self.her["id"])
+        self.assertEqual(asyncio.run(rememberer.find_line(her, "they love rain.")), "They love rain")
+        self.assertEqual(asyncio.run(rememberer.find_line(her, "They have a cat called Mini")), "They have a cat named Mini")
+        self.assertIsNone(asyncio.run(rememberer.find_line(her, "Their job is nursing")))
+
+
+class ConversationCorrectsTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.config = config(Path(self.folder.name))
+        self.store = MemoryStore()
+        self.her = self.store.create_companion("Luna", dict(DEFAULT_PERSONA), "af_heart")
+        self.store.update_companion(self.her["id"], {"memory": "- They have a cat named Mini\n- They love rain"})
+
+        async def complete(prompt):
+            return "YES" if prompt.startswith("B is a line") else "NO"
+
+        rememberer = Rememberer(self.config, self.store, complete, FakeEmbedder())
+        transport, images = fake_services([], {})
+        self.conversation = Conversation(self.config, self.store, Ollama(self.config, transport),
+                                         ImageService(self.config, images), rememberer=rememberer)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def memory(self):
+        return self.store.companion(self.her["id"])["memory"]
+
+    def saved_with_a_reply(self, items):
+        chat = self.store.create_chat(self.her["id"])
+        return self.store.add_message(chat["id"], "luna", "Got it!", None, None, None, items)
+
+    def test_her_remember_tool_corrects_and_the_owner_can_put_the_old_line_back(self):
+        calls = [{"function": {"name": "remember", "arguments": {"fact": "They have a cat named Bella"}}}]
+        saved = asyncio.run(self.conversation.remember(self.her["id"], calls))
+        self.assertEqual(saved, [{"about": "them", "fact": "They have a cat named Bella", "replaced": "They have a cat named Mini"}])
+        self.assertEqual(self.memory(), "- They have a cat named Bella\n- They love rain")
+        message = self.saved_with_a_reply(saved)
+        self.assertEqual(serialize(message)["remembered"][0]["replaced"], "They have a cat named Mini")
+        _, found = self.store.forget_remembered(message["id"], 0)
+        self.assertTrue(found)
+        self.assertEqual(self.memory(), "- They have a cat named Mini\n- They love rain")
+
+    def test_her_forget_tool_takes_a_line_out_and_the_owner_can_put_it_back(self):
+        calls = [{"function": {"name": "forget", "arguments": {"fact": "They have a cat called Mini"}}},
+                 {"function": {"name": "forget", "arguments": {"fact": "Their job is nursing"}}}]
+        forgot = asyncio.run(self.conversation.forget(self.her["id"], calls))
+        self.assertEqual(forgot, [{"about": "them", "fact": "They have a cat named Mini", "forgot": True}])
+        self.assertEqual(self.memory(), "- They love rain")
+        message = self.saved_with_a_reply(forgot)
+        self.assertTrue(serialize(message)["remembered"][0]["forgot"])
+        _, found = self.store.forget_remembered(message["id"], 0)
+        self.assertTrue(found)
+        self.assertEqual(self.memory(), "- They love rain\n- They have a cat named Mini")
+
+    def test_a_forget_she_types_out_is_still_made(self):
+        calls, text = written_remembers('Sorry! forget {"fact": "They love rain"} Noted 💕')
+        self.assertEqual(calls, [{"function": {"name": "forget", "arguments": {"fact": "They love rain"}}}])
+        self.assertEqual(text, "Sorry!  Noted 💕")
+
+
+class MemoryEditTests(unittest.TestCase):
+    def test_a_line_is_replaced_in_its_place_and_a_change_is_undone(self):
+        memory = "- A\n- They have a cat named Mini\n- B"
+        self.assertEqual(with_line_replaced(memory, "they have a cat named mini", "They have a cat named Bella"),
+                         ("- A\n- They have a cat named Bella\n- B", True))
+        self.assertEqual(with_line_replaced(memory, "Gone", "New"), (memory, False))
+        corrected = "- A\n- They have a cat named Bella\n- B"
+        self.assertEqual(undone(corrected, {"fact": "They have a cat named Bella", "replaced": "They have a cat named Mini"}),
+                         (memory, True))
+        self.assertEqual(undone("- A", {"fact": "B", "forgot": True}), ("- A\n- B", True))
+        self.assertEqual(undone("- A\n- B", {"fact": "B", "forgot": True}), ("- A\n- B", False))
+        self.assertEqual(undone("- A\n- B", {"fact": "B"}), ("- A", True))

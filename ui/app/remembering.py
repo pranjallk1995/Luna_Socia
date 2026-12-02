@@ -59,6 +59,16 @@ and a dog, pizza and biryani, two different names) make them different facts; th
 same. Answer YES or NO only.
 A: {new}
 B: {known}"""
+# A fact merely close to a line, and not the same fact, may correct it: her chat model is asked. Only in a live
+# chat: what is read from old imported conversations is never allowed to overwrite what she learnt since.
+UPDATE_PROMPT = """B is a line remembered about someone. A is new. Does A correct or update B, so that B is no
+longer true? YES for a new name for the same pet or person, a move to another city, a new job, a changed date or
+number, or A saying B was wrong. NO when both can be true at once: a second pet, another favourite, an added
+detail. Answer YES or NO only.
+A: {new}
+B: {known}"""
+# The line she is told to forget is found by its words, or else by meaning at least this close.
+FORGET_MATCH = 0.8
 CONTEXT_START = "(start of the chat)"
 
 # Her chat model writes the fact, or NONE. The examples' names are made up and never in a real chat: a fact
@@ -263,6 +273,13 @@ class Rememberer:
         """The facts she does not have yet: each compared by meaning (cosine of embeddings) with her memory
         (``who`` "you") or her bio ("her"), and with the facts before it in ``facts``. Every way she remembers
         goes through here. If the embedding model cannot be reached, the facts are kept rather than lost."""
+        return [fact for fact, _ in await self.placed(companion, who, facts, corrections=False)]
+
+    async def placed(self, companion: dict[str, Any], who: str, facts: list[str],
+                     corrections: bool = True) -> list[tuple[str, str | None]]:
+        """Where each new fact goes: (fact, None) to be added, or (fact, line) to replace a line of her memory it
+        corrects ("Their cat is called Bella" for "They have a cat named Mini"). A fact she has is left out. Only
+        her memory of you is corrected; her bio only grows."""
         facts = [fact for fact in facts if fact.strip()]
         if not facts:
             return []
@@ -271,43 +288,83 @@ class Rememberer:
             candidates = await asyncio.to_thread(self.embedder.vectors, [fact.removeprefix("- ").strip() for fact in facts])
         except Exception:  # noqa: BLE001 - a duplicate is better than a lost fact
             logger.exception("Could not compare new facts with what she has; keeping them")
-            return facts
+            return [(fact, None) for fact in facts]
         pool = list(known) if known.size else []
         texts = known_lines(companion, who) if known.size else []
-        kept = []
+        placed = []
         for fact, vector in zip(facts, candidates):
-            same = await self.same_as_known(fact, vector, pool, texts)
+            same, replaces = await self.compare(fact, vector, pool, texts, corrections and who == "you")
             if same:
                 logger.info("Already known (%s): %s", same, fact)
                 continue
-            kept.append(fact)
+            if replaces is not None:
+                logger.info("Corrects %r: %s", texts[replaces], fact)
+                placed.append((fact, texts[replaces]))
+                pool[replaces], texts[replaces] = vector, fact.removeprefix("- ").strip()
+                continue
+            placed.append((fact, None))
             pool.append(vector)
             texts.append(fact.removeprefix("- ").strip())
-        return kept
+        return placed
 
     async def same_as_known(self, fact: str, vector: np.ndarray, pool: list[np.ndarray], texts: list[str]) -> str:
         """Why ``fact`` is one she has (a near copy, or the line her chat model said it repeats), or "" if new."""
+        return (await self.compare(fact, vector, pool, texts, corrections=False))[0]
+
+    async def compare(self, fact: str, vector: np.ndarray, pool: list[np.ndarray], texts: list[str],
+                      corrections: bool) -> tuple[str, int | None]:
+        """Why ``fact`` is one she has ("" if new), and with ``corrections``, the index of the line it corrects.
+
+        A near copy is the same at once. Each line merely close to it is shown to her chat model: is it the same
+        fact? Then, when it is not, does it correct that line? Without her chat model, closeness alone decides
+        sameness, and nothing is corrected: a wrong correction loses a true line."""
         if not pool:
-            return ""
+            return "", None
         scores = np.stack(pool) @ vector
         order = np.argsort(-scores)
         best = float(scores[order[0]])
         if best >= SURELY_SAME:
-            return f"{best:.2f}"
+            return f"{best:.2f}", None
         close = [int(index) for index in order[:JUDGED_LINES] if scores[index] >= MAYBE_SAME]
         if not close:
-            return ""
+            return "", None
         if self.complete is None:
-            return f"{best:.2f}" if best >= SAME_FACT else ""
+            return (f"{best:.2f}" if best >= SAME_FACT else ""), None
+        new = fact.removeprefix("- ").strip()
         try:
             for index in close:
-                answer = await self.complete(SAME_PROMPT.format(new=fact.removeprefix("- ").strip(), known=texts[index]))
+                answer = await self.complete(SAME_PROMPT.format(new=new, known=texts[index]))
                 if answer.strip().upper().startswith("YES"):
-                    return f"{float(scores[index]):.2f}, same as {texts[index]!r}"
+                    return f"{float(scores[index]):.2f}, same as {texts[index]!r}", None
+            if corrections:
+                for index in close:
+                    answer = await self.complete(UPDATE_PROMPT.format(new=new, known=texts[index]))
+                    if answer.strip().upper().startswith("YES"):
+                        return "", index
         except Exception:  # noqa: BLE001 - closeness alone decides then
             logger.exception("Could not ask whether a fact is one she has")
-            return f"{best:.2f}" if best >= SAME_FACT else ""
-        return ""
+            return (f"{best:.2f}" if best >= SAME_FACT else ""), None
+        return "", None
+
+    async def find_line(self, companion: dict[str, Any], wording: str) -> str | None:
+        """The line of her memory she means by ``wording``: the same words, or else the closest by meaning, if
+        close enough; None when nothing is."""
+        wanted = wording.removeprefix("- ").strip().rstrip(".").casefold()
+        lines = known_lines(companion, "you")
+        if not wanted or not lines:
+            return None
+        exact = next((line for line in lines if line.rstrip(".").casefold() == wanted), None)
+        if exact is not None:
+            return exact
+        try:
+            known = await self.known_vectors(companion, "you")
+            vector = (await asyncio.to_thread(self.embedder.vectors, [wording.removeprefix("- ").strip()]))[0]
+        except Exception:  # noqa: BLE001 - nothing is forgotten then
+            logger.exception("Could not find the line she was told to forget")
+            return None
+        scores = known @ vector
+        best = int(np.argmax(scores))
+        return lines[best] if float(scores[best]) >= FORGET_MATCH else None
 
     async def write(self, who: str, before: str, text: str) -> str:
         quoted = f'Previous message: "{before[:200]}"\n' if before else ""
@@ -339,7 +396,13 @@ class Rememberer:
             companion = await asyncio.to_thread(self.store.companion, companion_id)
             if companion is None:
                 return saved
-            if not await self.new_facts(companion, who, [fact]):
+            placed = await self.placed(companion, who, [fact])
+            if not placed:
+                continue
+            replaces = placed[0][1]
+            if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
+                logger.info("Corrected about %s (%.2f): %r to %s", about, sure, replaces, fact)
+                saved.append({"about": about, "fact": fact, "sure": round(sure, 2), "replaced": replaces})
                 continue
             if who == "you":
                 added = await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS)

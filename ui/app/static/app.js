@@ -690,24 +690,31 @@ function messageElement(message) {
   return element;
 }
 
-// What she saved with this reply, for every chat: each fact with an × to take it back if she got it wrong.
+// What she changed in her memory with this reply, for every chat: a fact saved, a line corrected (old → new) or
+// a line forgotten, each with an × to take it back if she got it wrong.
 function rememberedLine(message) {
   const line = element("p", { className: "sc-remembered" }, "Remembered: ");
   message.remembered.forEach((item, position) => {
     if (position) line.append(" · ");
     const where = item.about === "me" ? "her bio" : "her memory of you";
-    const forget = element("button", { type: "button", className: "sc-forget", textContent: "×",
-                                       title: `Wrong? Take it out of ${where}` });
-    forget.setAttribute("aria-label", `Forget: ${item.fact}`);
+    const undo = item.replaced ? `Wrong? Put back "${item.replaced}"`
+      : item.forgot ? `Wrong? Put it back in ${where}` : `Wrong? Take it out of ${where}`;
+    const forget = element("button", { type: "button", className: "sc-forget", textContent: "×", title: undo });
+    forget.setAttribute("aria-label", undo);
     forget.addEventListener("click", () => forgetFact(message.id, item, line));
-    line.append(element("span", { className: "sc-fact" }, item.fact, forget));
+    const words = item.replaced
+      ? ["updated: ", element("s", {}, item.replaced), " → ", item.fact]
+      : item.forgot ? ["forgot: ", element("s", {}, item.fact)] : [item.fact];
+    line.append(element("span", { className: "sc-fact" }, ...words, forget));
   });
   return line;
 }
 
 async function forgetFact(id, item, line) {
   const where = item.about === "me" ? "her bio" : "her memory of you";
-  if (!confirm(`Forget "${item.fact}"? It comes out of ${where}.`)) return;
+  const question = item.replaced ? `Put back "${item.replaced}" in place of "${item.fact}"?`
+    : item.forgot ? `Put "${item.fact}" back in ${where}?` : `Forget "${item.fact}"? It comes out of ${where}.`;
+  if (!confirm(question)) return;
   const reply = await fetch(`/api/messages/${id}/remembered/${item.index}`, { method: "DELETE" }).catch(() => null);
   if (!reply?.ok) {
     const { error } = (await reply?.json().catch(() => null)) || {};

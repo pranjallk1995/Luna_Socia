@@ -48,7 +48,7 @@ COPIED_REACTION = re.compile(r"^[ \t]*\[Reacted [^\]\n]*\][ \t]*\n?", re.MULTILI
 # A reaction she wrote out ("react: ❤️" on a line of its own) instead of calling the tool.
 WRITTEN_REACTION = re.compile(r"^[ \t]*react(?:ion)?\s*[:(]\s*[\"']?([^\s\"')]+)[\"')]*[ \t]*$\n?", re.IGNORECASE | re.MULTILINE)
 # A remember call she typed out ('remember {"about":"them","fact":"..."}') instead of making it.
-WRITTEN_REMEMBER = re.compile(r"\bremember\s*(\{[^{}]*\})", re.IGNORECASE)
+WRITTEN_REMEMBER = re.compile(r"\b(remember|forget)\s*(\{[^{}]*\})", re.IGNORECASE)
 WRITTEN_NOTE = re.compile(r"\bnote\(\s*(?:text\s*=\s*)?[\"'“]?(.*?)[\"'”]?\s*\)", re.IGNORECASE)
 
 
@@ -313,8 +313,10 @@ def serialize(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row["created_at"].isoformat(),
         "edited": row.get("edited_at") is not None,
         "reply_to": quoted(row),
-        # What she saved with this reply, each with its place in the list (to forget it by); not the forgotten.
-        "remembered": [{"index": index, "about": item.get("about"), "fact": item.get("fact")}
+        # What she changed in her memory with this reply, each with its place in the list (to take it back by): a
+        # fact saved, one that replaced a line ("replaced"), or a line she forgot ("forgot"); not those taken back.
+        "remembered": [{"index": index, "about": item.get("about"), "fact": item.get("fact"),
+                        "replaced": item.get("replaced"), "forgot": bool(item.get("forgot"))}
                        for index, item in enumerate(row.get("remembered") or []) if not item.get("forgotten")],
     }
 
@@ -382,7 +384,7 @@ CHOSEN_APP = ("\n\nFor {name}'s last message, use {app}: your functions {functio
 # {"name": ..., "arguments": {...}}, with or without <tool_call> tags around it.
 WRITTEN_CALL = re.compile(r"(?:</?tool_call>\s*)*(\{\s*\"name\"\s*:\s*\"[^\"]+\"\s*,\s*\"arguments\"\s*:.*\})\s*(?:</?tool_call>)*",
                           re.DOTALL)
-CALL_MARKER = re.compile(r"</?tool_call>|\{\s*\"name\"\s*:|\bremember\s*\{|\[\s*create[_ ]image", re.IGNORECASE)
+CALL_MARKER = re.compile(r"</?tool_call>|\{\s*\"name\"\s*:|\b(?:remember|forget)\s*\{|\[\s*create[_ ]image", re.IGNORECASE)
 
 
 def written_calls(text: str) -> tuple[list[dict[str, Any]], str]:
@@ -507,15 +509,15 @@ def written_reactions(text: str) -> tuple[list[dict[str, Any]], str]:
 
 
 def written_remembers(text: str) -> tuple[list[dict[str, Any]], str]:
-    """remember calls she typed out instead of making them, and her text without them."""
+    """remember and forget calls she typed out instead of making them, and her text without them."""
     calls = []
     for match in WRITTEN_REMEMBER.finditer(text):
         try:
-            arguments = json.loads(match.group(1))
+            arguments = json.loads(match.group(2))
         except ValueError:
             continue
         if isinstance(arguments, dict) and arguments.get("fact"):
-            calls.append({"function": {"name": "remember", "arguments": arguments}})
+            calls.append({"function": {"name": match.group(1).lower(), "arguments": arguments}})
     return calls, WRITTEN_REMEMBER.sub("", text).strip() if calls else text
 
 
@@ -999,6 +1001,7 @@ class Conversation:
         calls = [*calls, *reacted, *typed]
         noted = await self.write_notes(chat_id, [*calls, *written_notes(text)])
         remembered = await self.remember(companion["id"], calls)
+        remembered += await self.forget(companion["id"], calls)
         if remembered:
             yield {"type": "remembered", "facts": [item["fact"] for item in remembered]}
         reaction = await self.react(calls, rows)
@@ -1051,8 +1054,13 @@ class Conversation:
                 used.append({"function": {"name": "note", "arguments": {"text": note}}})
                 results.append({"role": "tool", "content": "Noted. Only you can see it."})
             for item in remembered:
+                if item.get("forgot"):
+                    used.append({"function": {"name": "forget", "arguments": {"fact": item["fact"]}}})
+                    results.append({"role": "tool", "content": "Forgotten for every chat."})
+                    continue
                 used.append({"function": {"name": "remember", "arguments": {"fact": item["fact"]}}})
-                results.append({"role": "tool", "content": "Remembered for every chat."})
+                results.append({"role": "tool", "content": f"Corrected: it replaces \"{item['replaced']}\"." if item.get("replaced")
+                                else "Remembered for every chat."})
             if reaction:
                 used.append({"function": {"name": "react", "arguments": {"emoji": reaction["reaction"]}}})
                 results.append({"role": "tool", "content": "Your reaction is on their message."})
@@ -1092,7 +1100,8 @@ class Conversation:
                 logger.exception("Remembering after the turn failed")
                 learnt = []
             known = {item["fact"] for item in remembered}
-            new = [{"about": item["about"], "fact": item["fact"]} for item in learnt if item["fact"] not in known]
+            new = [{key: item[key] for key in ("about", "fact", "replaced") if key in item}
+                   for item in learnt if item["fact"] not in known]
             if new:
                 remembered = [*remembered, *new]
                 yield {"type": "remembered", "facts": [item["fact"] for item in remembered]}
@@ -1111,12 +1120,16 @@ class Conversation:
         if not task.cancelled() and task.exception() is not None:
             logger.error("Her memory's upkeep failed", exc_info=task.exception())
 
-    async def is_new(self, companion_id: int, who: str, fact: str) -> bool:
-        """Whether a fact she chose to remember says something she does not have yet, by meaning (app/remembering.py)."""
+    async def placement(self, companion_id: int, who: str, fact: str) -> tuple[bool, str | None]:
+        """Whether a fact she chose to remember says something she does not have yet, by meaning, and the line of
+        her memory it corrects, if any (app/remembering.py)."""
         if self.rememberer is None:
-            return True
+            return True, None
         companion = await asyncio.to_thread(self.store.companion, companion_id)
-        return companion is not None and bool(await self.rememberer.new_facts(companion, who, [fact]))
+        if companion is None:
+            return False, None
+        placed = await self.rememberer.placed(companion, who, [fact])
+        return (True, placed[0][1]) if placed else (False, None)
 
     async def remember(self, companion_id: int, calls: list[dict[str, Any]]) -> list[dict[str, str]]:
         """The facts she chose to remember, added to her memory for every chat; the ones that are new, each with
@@ -1139,7 +1152,11 @@ class Conversation:
                 # About herself: into her bio (which is about "she"), so she says the same next time.
                 fact = re.sub(r"^(?:I'm|I am)\b", "She is", fact)
                 fact = re.sub(r"^My\b", "Her", re.sub(r"^I\b", "She", fact))
-            if not await self.is_new(companion_id, "her" if about_her else "you", fact):
+            keep, replaces = await self.placement(companion_id, "her" if about_her else "you", fact)
+            if not keep:
+                continue
+            if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
+                remembered.append({"about": "them", "fact": fact, "replaced": replaces})
                 continue
             if about_her:
                 if await asyncio.to_thread(self.store.add_to_bio, companion_id, [fact], SociaConfig.ABOUT_CHARS):
@@ -1147,6 +1164,32 @@ class Conversation:
             elif await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS):
                 remembered.append({"about": "them", "fact": fact})
         return remembered
+
+    async def forget(self, companion_id: int, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The lines of her memory she was told are wrong and forgot, found by their words or meaning; each shown
+        under her reply as forgotten, so the owner can put it back."""
+        forgot = []
+        for call in calls:
+            if (call.get("function") or {}).get("name") != "forget":
+                continue
+            arguments = call["function"].get("arguments") or {}
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments or "{}")
+                except json.JSONDecodeError:
+                    continue
+            wording = " ".join(str(arguments.get("fact") or arguments.get("text") or "").split())[:SociaConfig.NOTE_CHARS]
+            companion = await asyncio.to_thread(self.store.companion, companion_id)
+            if not wording or companion is None:
+                continue
+            line = await self.rememberer.find_line(companion, wording) if self.rememberer is not None else None
+            if line is None:
+                line = next((l.removeprefix("- ").strip() for l in (companion.get("memory") or "").splitlines()
+                             if l.removeprefix("- ").strip().rstrip(".").casefold() == wording.rstrip(".").casefold()), None)
+            if line and await asyncio.to_thread(self.store.forget_line, companion_id, line):
+                logger.info("Forgot, as told: %s", line)
+                forgot.append({"about": "them", "fact": line, "forgot": True})
+        return forgot
 
     async def write_notes(self, chat_id: int, calls: list[dict[str, Any]]) -> list[str]:
         """What she wrote down with note, added to the chat's private notes."""

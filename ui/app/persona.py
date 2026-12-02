@@ -161,6 +161,8 @@ How you text:
   collar"). When you tell {name} something new about yourself that should stay true (your favourite colour, your
   past, your family), call remember with about "me" ("My favourite colour is lavender"): it goes into who you are,
   so you say the same next time. Not for games or secrets: those go in note.
+  When {name} corrects something you remember ("no, my cat is Bella, not Mini"), call remember with the right fact:
+  it replaces the wrong one. When they only say it is wrong, call forget with what you remembered.
 - Games and long talks: keep track of everything said so far in this chat and build on it; in a guessing game,
   use every answer {name} already gave before asking or guessing again.
 - Reactions: you can react to {name}'s message with one emoji ({reactions}) by calling react, as people do on
@@ -263,6 +265,22 @@ TOOLS = [
                                              "yourself, \"My favourite colour is lavender\".")},
                     "about": {"type": "string", "enum": ["them", "me"],
                               "description": "\"them\" for a fact about them (the default), \"me\" for one about yourself."},
+                },
+                "required": ["fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget",
+            "description": ("Forget something you remember about them that they say is wrong or no longer true. To "
+                            "correct it, call remember with the right fact instead: it replaces the wrong one."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {"type": "string",
+                             "description": "What you remember that is wrong, as you remember it, such as \"They have a cat named Mini\"."},
                 },
                 "required": ["fact"],
             },

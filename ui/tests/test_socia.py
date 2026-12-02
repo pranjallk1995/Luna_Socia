@@ -20,7 +20,7 @@ from app.chat import (quoted, reply_note, serialize, TOGETHER, plain_description
                       written_notes, written_picture)
 from app.memory import ExportError, MemoryReader, fact_lines, facts_about_her, facts_about_them, parse_export, their_words
 from app.config import SociaConfig
-from app.store import without_fact
+from app.store import undone, with_line_replaced, without_fact
 from app.images import ImageError, ImageService
 from app.ollama import Ollama
 from app.persona import DEFAULT_PERSONA, clean_persona, image_prompt, system_prompt
@@ -191,6 +191,16 @@ class MemoryStore:
         her["memory"] = "\n".join([*lines, line])
         return True
 
+    def correct(self, companion_id, old, new):
+        her = next(c for c in self.companions_ if c["id"] == companion_id)
+        her["memory"], found = with_line_replaced(her["memory"], old, new)
+        return found
+
+    def forget_line(self, companion_id, line):
+        her = next(c for c in self.companions_ if c["id"] == companion_id)
+        her["memory"], found = without_fact(her["memory"], "them", line)
+        return found
+
     def add_to_bio(self, companion_id, facts, limit):
         her = next(c for c in self.companions_ if c["id"] == companion_id)
         about, added = str(her["persona"].get("about") or "").strip(), []
@@ -343,7 +353,7 @@ class MemoryStore:
         item = items[index]
         her = next(c for c in self.companions_ if c["id"] == self.chat(row["chat_id"])["companion_id"])
         if item["about"] == "them":
-            her["memory"], found = without_fact(her["memory"], "them", item["fact"])
+            her["memory"], found = undone(her["memory"], item)
         else:
             about, found = without_fact(str(her["persona"].get("about") or ""), "me", item["fact"])
             her["persona"] = {**her["persona"], "about": about}
