@@ -221,6 +221,12 @@
         </div>
         <div class="sc-attachments" id="attachment" hidden></div>
         <div class="sc-emoji-panel" id="emoji-panel" role="group" aria-label="Emoji" hidden></div>
+        <div class="sc-format" id="format-panel" role="group" aria-label="Formatting" hidden>
+          <button type="button" data-format="bold" title="Bold (Ctrl+B)" aria-label="Bold"><strong>B</strong></button>
+          <button type="button" data-format="italic" title="Italic (Ctrl+I)" aria-label="Italic"><em>I</em></button>
+          <button type="button" data-format="strike" title="Strikethrough (Ctrl+Shift+X)" aria-label="Strikethrough"><s>S</s></button>
+          <button type="button" data-format="code" title="Code (Ctrl+E)" aria-label="Code"><code>&lt;/&gt;</code></button>
+        </div>
         <div class="sc-row">
           <label class="sc-icon" title="Send photos or PDFs (up to 3), or paste one with Ctrl+V">
             <input type="file" id="photo" accept="image/*,application/pdf,.pdf" multiple hidden>
@@ -231,6 +237,7 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/></svg>
             <span class="sc-visually-hidden">Emoji</span>
           </button>
+          <button class="sc-icon" type="button" id="format-toggle" title="Bold, italic and more" aria-label="Formatting" aria-expanded="false" aria-controls="format-panel"><b aria-hidden="true">Aa</b></button>
           <textarea data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false" id="text" rows="1" placeholder="Message her" aria-label="Message" enterkeyhint="enter"></textarea>
           <button class="sc-icon" type="button" id="mic" title="Record a voice message">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10a7 7 0 0 1-14 0"/><path d="M12 17v5"/></svg>

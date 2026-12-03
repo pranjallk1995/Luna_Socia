@@ -505,6 +505,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn("<image2> and <image3> are pictures of the same woman", prompt)
 
     def test_the_voice_skips_emoji_and_actions(self):
+        self.assertEqual(speakable("**So** ~~late~~ ***very*** `code` *yawns* now"), "So late very code now")
         self.assertEqual(speakable("Rain again? 😂 *giggles* Coffee, then? ❤️"), "Rain again? Coffee, then?")
 
 

@@ -45,6 +45,8 @@ def language(text: str, voice: str) -> str:
 def speakable(text: str) -> str:
     """The words of a message, without emoji or the text of actions like *smiles*."""
     text = PICTOGRAPHS.sub("", text)
+    # Bold, struck or code words are said; only their marks go.
+    text = re.sub(r"\*\*|~~|`", "", text.replace("***", "**"))
     text = re.sub(r"\*[^*]{1,60}\*", "", text)
     return re.sub(r"\s+", " ", text).strip()
 

@@ -212,6 +212,14 @@ button, textarea, input, select { font: inherit; color: inherit; }
 }
 .sc-user .sc-bubble { background: var(--sc-mine); color: var(--sc-mine-text); border-bottom-right-radius: 0.35rem; }
 .sc-luna .sc-bubble { background: var(--sc-luna); border-bottom-left-radius: 0.35rem; }
+/* Rich text in messages, and the buttons that type it. */
+.sc-bubble a { color: inherit; text-decoration: underline; text-underline-offset: 0.15em; }
+.sc-bubble code { padding: 0.05rem 0.3rem; border-radius: 0.3rem; background: rgb(128 128 128 / 0.28); font-size: 0.92em; }
+.sc-bubble .sc-code-block { display: block; padding: 0.5rem 0.65rem; border-radius: 0.6rem; }
+.sc-format { display: flex; gap: 0.3rem; margin-bottom: 0.45rem; }
+.sc-format[hidden] { display: none; }
+.sc-format button { min-width: 2.75rem; height: 2.75rem; border: 1px solid var(--lv-border); border-radius: 0.6rem; background: var(--lv-control); color: var(--lv-text); cursor: pointer; }
+.sc-format button:hover { background: var(--lv-control-hover); }
 .sc-picture { display: block; max-width: 100%; width: 20rem; border-radius: 1rem; margin-bottom: 0.25rem; cursor: zoom-in; background: var(--lv-control); }
 .sc-meta { display: flex; align-items: center; gap: 0.4rem; margin-top: 0.15rem; color: var(--lv-muted); font-size: 0.68rem; }
 .sc-meta-action { display: inline-grid; place-items: center; width: 1.6rem; height: 1.6rem; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--lv-muted); cursor: pointer; }

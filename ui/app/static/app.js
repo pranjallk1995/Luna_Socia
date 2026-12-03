@@ -56,6 +56,88 @@ function element(tag, props = {}, ...children) {
   return node;
 }
 
+// Rich text in messages: **bold**, *italic* or _italic_, ~~struck~~, `code`, a ``` block and links. Built from nodes,
+// never from HTML, so nothing in a message can become markup. A mark with a letter outside it (2*3*4, snake_case) or
+// a space inside it is left as typed, and so is one not closed yet while she is still writing.
+const RICH = new RegExp([
+  "```(?:[a-z]*\\n)?(?<block>[\\s\\S]+?)```",
+  "`(?<code>[^`\\n]+)`",
+  "\\[(?<label>[^\\[\\]\\n]+)\\]\\((?<target>https?://[^\\s()]+)\\)",
+  "(?<url>https?://[^\\s<>\"*`]+[^\\s<>\"*`.,!?;:')\\]])",
+  "\\*\\*(?!\\s)(?<bold>[^\\n]+?)(?<!\\s)\\*\\*(?!\\*)",
+  "(?<![\\p{L}\\p{N}_])__(?!\\s)(?<bold2>[^\\n]+?)(?<!\\s)__(?![\\p{L}\\p{N}_])",
+  "~~(?!\\s)(?<struck>[^\\n]+?)(?<!\\s)~~",
+  "(?<![\\p{L}\\p{N}*])\\*(?![\\s*])(?<italic>[^*\\n]*[^*\\s])\\*(?![\\p{L}\\p{N}*])",
+  "(?<![\\p{L}\\p{N}_])_(?![\\s_])(?<italic2>[^_\\n]*[^_\\s])_(?![\\p{L}\\p{N}_])",
+].join("|"), "gu");
+
+function rich(words) {
+  const nodes = [];
+  let at = 0;
+  for (const found of words.matchAll(RICH)) {
+    if (found.index > at) nodes.push(words.slice(at, found.index));
+    at = found.index + found[0].length;
+    const g = found.groups;
+    if (g.block !== undefined) nodes.push(element("code", { className: "sc-code-block", textContent: g.block.replace(/\n$/, "") }));
+    else if (g.code !== undefined) nodes.push(element("code", { textContent: g.code }));
+    else if (g.label !== undefined || g.url !== undefined) {
+      nodes.push(element("a", { href: g.target ?? g.url, target: "_blank", rel: "noreferrer noopener", textContent: g.label ?? g.url }));
+    } else if (g.bold ?? g.bold2) nodes.push(element("strong", {}, ...rich(g.bold ?? g.bold2)));
+    else if (g.struck) nodes.push(element("s", {}, ...rich(g.struck)));
+    else nodes.push(element("em", {}, ...rich(g.italic ?? g.italic2)));
+  }
+  if (at < words.length) nodes.push(words.slice(at));
+  return nodes;
+}
+
+// A message's words without its marks, for one-line previews.
+const plain = (words) => element("span", {}, ...rich(words)).textContent;
+
+// Formatting what is typed: the marks go around the selection, or come off it; with nothing selected, the cursor
+// goes between them. execCommand keeps Ctrl+Z working, which setRangeText alone would not.
+const MARKS = { bold: "**", italic: "*", strike: "~~", code: "`" };
+
+function format(box, kind) {
+  const mark = MARKS[kind];
+  const { value } = box;
+  let start = box.selectionStart;
+  let end = box.selectionEnd;
+  // Marks must touch the words: leave spaces at the ends of the selection outside.
+  while (start < end && /\s/.test(value[start])) start += 1;
+  while (end > start && /\s/.test(value[end - 1])) end -= 1;
+  const count = (from, step) => {
+    let n = 0;
+    while (value[from + n * step] === mark[0]) n += 1;
+    return n;
+  };
+  const around = Math.min(count(start - 1, -1), count(end, 1));
+  // Of one to three stars, one is italic, two bold, three both.
+  const on = kind === "italic" ? around % 2 === 1 : around >= mark.length;
+  const words = value.slice(start, end);
+  const put = on ? words : mark + words + mark;
+  const from = on ? start - mark.length : start;
+  box.focus();
+  box.setSelectionRange(from, on ? end + mark.length : end);
+  let done = false;
+  try { done = put !== "" && document.execCommand("insertText", false, put); } catch { /* not in this browser */ }
+  if (!done) {
+    box.setRangeText(put);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  const first = on ? from : from + mark.length;
+  box.setSelectionRange(first, first + words.length);
+}
+
+// Ctrl (or ⌘) with B, I, E for code, or Shift+X to strike out.
+function formatKey(event) {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const key = event.key.toLowerCase();
+  const kind = event.shiftKey ? { x: "strike" }[key] : { b: "bold", i: "italic", e: "code" }[key];
+  if (!kind) return;
+  event.preventDefault();
+  format(event.currentTarget, kind);
+}
+
 function timeAgo(iso) {
   if (!iso) return "";
   const minutes = Math.round((Date.now() - new Date(iso)) / 60000);
@@ -665,7 +747,7 @@ function messageElement(message) {
     row.className = "sc-bubble-row";
     const bubble = document.createElement("div");
     bubble.className = "sc-bubble";
-    bubble.textContent = message.content;
+    bubble.append(...rich(message.content));
     row.append(bubble);
     if (message.role === "luna" && message.id) {
       // Her voice, right beside what she said.
@@ -903,6 +985,7 @@ function editMessage(message, item) {
     background(resend(message.id));
   };
   box.addEventListener("input", fit);
+  box.addEventListener("keydown", formatKey);
   box.addEventListener("keydown", (event) => {
     if (entersSend(event)) { event.preventDefault(); background(done()); }
     if (event.key === "Escape") { event.preventDefault(); close(); }
@@ -1032,7 +1115,7 @@ function quoteContent(quoted) {
     || (quoted.image_url ? (quoted.image_kind === "generated" ? "Picture" : "Photo") : "Message");
   const body = element("span", { className: "sc-quote-text" },
     element("strong", { className: `sc-quote-who sc-quote-who-${quoted.role}`, textContent: whoSent(quoted.role) }),
-    element("span", { className: "sc-quote-words", textContent: words }));
+    element("span", { className: "sc-quote-words", textContent: plain(words) }));
   const thumb = quoted.image_url ? element("img", { className: "sc-quote-thumb", src: quoted.image_url, alt: "", loading: "lazy" }) : null;
   return [body, thumb].filter(Boolean);
 }
@@ -1229,7 +1312,7 @@ async function loadChats() {
     const title = document.createElement("strong");
     title.textContent = chat.title;
     const line = document.createElement("span");
-    line.textContent = [chatTime(chat.updated_at), chat.last].filter(Boolean).join(" · ");
+    line.textContent = [chatTime(chat.updated_at), plain(chat.last ?? "")].filter(Boolean).join(" · ");
     const started = document.createElement("small");
     started.textContent = startedLabel(chat.created_at);
     open.append(title, started, line);
@@ -1323,7 +1406,8 @@ function handle(event, reply) {
         reply.typing.replaceWith(reply.bubble);
         setPresence("typing…", true);
       }
-      reply.bubble.textContent += event.text;
+      reply.words = (reply.words ?? "") + event.text;
+      reply.bubble.replaceChildren(...rich(reply.words));
       break;
     case "filed":
       // She saved documents in Luna Lexia, hidden unless you asked for your library: a document's lock ticks.
@@ -1529,7 +1613,7 @@ function pendingPhoto(files, words) {
       ? element("img", { className: "sc-picture", src: urls[i], alt: "Your photo, sending" })
       : element("span", { className: "sc-attachment-doc" }, documentIcon(), element("span", { textContent: file.name })))), upload);
   const node = element("div", { className: "sc-message sc-user sc-pending" }, figure,
-    words ? element("div", { className: "sc-bubble-row" }, element("div", { className: "sc-bubble", textContent: words })) : null);
+    words ? element("div", { className: "sc-bubble-row" }, element("div", { className: "sc-bubble" }, ...rich(words))) : null);
   list.append(node);
   $("empty").hidden = true;
   toBottom();
@@ -1590,6 +1674,22 @@ function wireEmoji() {
     if (!panel.hidden && !event.target.closest("#emoji-panel, #emoji-toggle")) closeEmoji();
   });
   panel.addEventListener("keydown", (event) => { if (event.key === "Escape") { closeEmoji(); text.focus(); } });
+}
+
+// Formatting buttons, for phones and for anyone who does not know the shortcuts.
+function wireFormat() {
+  const panel = $("format-panel");
+  const toggle = $("format-toggle");
+  const show = (open) => { panel.hidden = !open; toggle.setAttribute("aria-expanded", String(open)); };
+  // Pressing a button must not take the cursor, the selection or a phone's keyboard from the message.
+  for (const node of [panel, toggle]) node.addEventListener("pointerdown", (event) => event.preventDefault());
+  for (const node of [panel, toggle]) node.addEventListener("mousedown", (event) => event.preventDefault());
+  toggle.addEventListener("click", () => show(panel.hidden));
+  panel.addEventListener("click", (event) => {
+    const kind = event.target.closest("button")?.dataset.format;
+    if (kind) format(text, kind);
+  });
+  panel.addEventListener("keydown", (event) => { if (event.key === "Escape") { show(false); text.focus(); } });
 }
 
 // Voice: her replies aloud, and voice messages through the server's Whisper.
@@ -2069,6 +2169,7 @@ async function loadStatus() {
 function wire() {
   $("composer").addEventListener("submit", (event) => { event.preventDefault(); background(send()); });
   text.addEventListener("input", () => { resize(); saveDraft(); });
+  text.addEventListener("keydown", formatKey);
   text.addEventListener("keydown", (event) => {
     if (entersSend(event)) { event.preventDefault(); background(send()); }
     if (event.key === "Escape" && state.replyTo) { event.preventDefault(); clearReply(); }
@@ -2097,6 +2198,7 @@ function wire() {
     text.focus();
   });
   wireEmoji();
+  wireFormat();
   $("mic").addEventListener("click", toggleRecording);
   $("older").addEventListener("click", () => loadMessages(state.oldest));
 
