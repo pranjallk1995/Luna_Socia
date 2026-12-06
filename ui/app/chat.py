@@ -11,6 +11,7 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,21 +36,21 @@ PHOTO_MAX_SIDE = 2048
 # A picture she wrote out in brackets ("[You sent a picture: ...]") instead of calling
 # create_image: it is taken out of her text and taken as the call she meant.
 WRITTEN_PICTURE = re.compile(
-    r"\[\s*(?:you\s+)?(?:sends?|sent)?\s*(?:a\s+)?(?:picture|photo|selfie|image|pic)\s*:\s*([^\]]*)\]?",
-    re.IGNORECASE)
+    r"\[\s*(?:(?:you|send|sends|sent|a)\s+)*(?:picture|photo|selfie|image|pic)\s*:([^\]]*)\]?", re.IGNORECASE)
 # The tool's own name in brackets, then the picture's description as a paragraph ("[create_image]\nA soft golden
 # light..." on 23 November), or inside them ("[create_image: ...]").
 WRITTEN_TOOL_PICTURE = re.compile(
-    r"\[\s*create[_ ]image\s*(?::\s*([^\]]*))?\]\s*((?:(?!\n[ \t]*\n).)*)", re.IGNORECASE | re.DOTALL)
+    r"\[\s*create[_ ]image\s*(?::([^\]]*))?\]\s*([^\n]*(?:\n(?![ \t]*\n)[^\n]*)*)", re.IGNORECASE)
 # The brackets her history puts before the owner's messages ("[Reacted 😘 to your message: ...]"), copied into
 # a reply of hers.
 COPIED_REACTION = re.compile(r"^[ \t]*\[Reacted [^\]\n]*\][ \t]*\n?", re.MULTILINE)
-# A note she wrote out (note("the moon")) instead of calling the tool: taken out and kept as one.
 # A reaction she wrote out ("react: ❤️" on a line of its own) instead of calling the tool.
 WRITTEN_REACTION = re.compile(r"^[ \t]*react(?:ion)?\s*[:(]\s*[\"']?([^\s\"')]+)[\"')]*[ \t]*$\n?", re.IGNORECASE | re.MULTILINE)
 # A remember call she typed out ('remember {"about":"them","fact":"..."}') instead of making it.
 WRITTEN_REMEMBER = re.compile(r"\b(remember|forget)\s*(\{[^{}]*\})", re.IGNORECASE)
-WRITTEN_NOTE = re.compile(r"\bnote\(\s*(?:text\s*=\s*)?[\"'“]?(.*?)[\"'”]?\s*\)", re.IGNORECASE)
+# A note she wrote out (note("the moon")) instead of calling the tool: taken out and kept as one.
+WRITTEN_NOTE = re.compile(r"\bnote\(([^)]*)\)", re.IGNORECASE)
+NOTE_LABEL = re.compile(r"text\s*=\s*", re.IGNORECASE)
 
 
 # Words that mean she is to pick something and keep it secret (a guessing game, a riddle, a surprise).
@@ -84,7 +85,7 @@ OWNER_SENDS = re.compile(
 
 
 # In a text turn, looser: a picture word alone ("selfie?") or "send me one" after talk of one.
-ASKS_IN_TEXT = re.compile(r"\b(?:selfies?|pics?|pictures?|photos?|nudes?|snaps?)\b|\bsend (?:me|one|another|it)\b",
+ASKS_IN_TEXT = re.compile(r"\b(?:selfie|pic|picture|photo|nude|snap)s?\b|\bsend (?:me|one|another|it)\b",
                           re.IGNORECASE)
 
 
@@ -382,23 +383,82 @@ CHOSEN_APP = ("\n\nFor {name}'s last message, use {app}: your functions {functio
               "saw something in an app without calling it.")
 # A tool call she wrote into her text instead of making it, as small models sometimes do:
 # {"name": ..., "arguments": {...}}, with or without <tool_call> tags around it.
-WRITTEN_CALL = re.compile(r"(?:</?tool_call>\s*)*(\{\s*\"name\"\s*:\s*\"[^\"]+\"\s*,\s*\"arguments\"\s*:.*\})\s*(?:</?tool_call>)*",
-                          re.DOTALL)
+WRITTEN_CALL = re.compile(r"\{\s*\"name\"\s*:\s*\"[^\"]+\"\s*,\s*\"arguments\"\s*:")
+CALL_TAG = re.compile(r"</?tool_call>")
 CALL_MARKER = re.compile(r"</?tool_call>|\{\s*\"name\"\s*:|\b(?:remember|forget)\s*\{|\[\s*create[_ ]image", re.IGNORECASE)
 
 
+def read_arguments(call: dict[str, Any]) -> dict[str, Any]:
+    """A tool call's arguments, which a model may send as JSON text; ValueError when that cannot be read."""
+    arguments = (call.get("function") or {}).get("arguments") or {}
+    return json.loads(arguments) if isinstance(arguments, str) else arguments
+
+
+def arguments_of(call: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A tool call's arguments ({} without a call); None when they cannot be read."""
+    try:
+        return read_arguments(call or {})
+    except ValueError:
+        return None
+
+
+def named(call: dict[str, Any]) -> str:
+    return (call.get("function") or {}).get("name") or ""
+
+
+def first_call(calls: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    return next((call for call in calls if named(call) == name), None)
+
+
+def tool_call(name: str, **arguments: Any) -> dict[str, Any]:
+    return {"function": {"name": name, "arguments": arguments}}
+
+
+def calls_of(calls: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    """The arguments of each call of one tool, without the calls that cannot be read."""
+    read = (arguments_of(call) for call in calls if named(call) == name)
+    return [arguments for arguments in read if arguments is not None]
+
+
+def fact_of(arguments: dict[str, Any]) -> str:
+    """The fact of a remember or forget call, on one line and not too long."""
+    return " ".join(str(arguments.get("fact") or arguments.get("text") or "").split())[:SociaConfig.NOTE_CHARS]
+
+
+def how_many(arguments: dict[str, Any], key: str) -> int:
+    """How many pictures or documents a call asks for: from 1 to as many as she sees at once."""
+    try:
+        return min(max(int(arguments.get(key) or 1), 1), SociaConfig.PHOTOS_SEEN)
+    except (TypeError, ValueError):
+        return 1
+
+
+def last_message(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The owner's message she is answering, if the chat ends with one."""
+    return rows[-1] if rows and rows[-1]["role"] == "user" else None
+
+
+def stays_hidden(last: dict[str, Any] | None) -> bool:
+    """Hidden unless the owner's own words ask for the gallery: her say alone never makes a picture visible."""
+    return not (last and wants_gallery(last["content"] or ""))
+
+
 def written_calls(text: str) -> tuple[list[dict[str, Any]], str]:
-    """The tool calls she wrote out as text, and her text without them (and without stray tags)."""
-    calls = []
-    for match in WRITTEN_CALL.finditer(text):
+    """The tool call she wrote out as text, and her text without it (and without stray tags)."""
+    calls, cleaned = [], text
+    start, end = WRITTEN_CALL.search(text), text.rfind("}") + 1
+    if start and end > start.end():
+        cleaned = text[:start.start()] + text[end:]
         try:
-            call = json.loads(match.group(1))
+            call = json.loads(text[start.start():end])
         except ValueError:
-            continue
+            call = None
         if isinstance(call, dict) and isinstance(call.get("name"), str):
-            calls.append({"function": {"name": call["name"], "arguments": call.get("arguments") or {}}})
-    cleaned = re.sub(r"</?tool_call>", "", WRITTEN_CALL.sub("", text)) if calls or CALL_MARKER.search(text) else text
-    return calls, cleaned.strip()
+            calls.append(tool_call(call["name"]))
+            calls[0]["function"]["arguments"] = call.get("arguments") or {}
+    if not calls and not CALL_MARKER.search(text):
+        return [], text.strip()
+    return calls, CALL_TAG.sub("", cleaned).strip()
 
 
 def shown_part(said: str, shown: int) -> str:
@@ -438,6 +498,7 @@ Does {her}'s last message send a picture of herself, or say she is sending or ab
 answer only NONE. If it does, describe that picture in detail in English, as {her} would for her camera: the place,
 the light, what she wears (or that she is naked, if that is what was asked for), her pose and expression, and the
 camera (selfie, mirror shot, candid). Answer only the description, starting with "I"."""
+PICTURE_SENT = "The picture was sent."
 # How often chats that could not be named are tried again.
 NAME_RECHECK_SECONDS = 600
 
@@ -451,6 +512,27 @@ def clean_name(reply: str) -> str:
     return chat_title(name, False) if name else ""
 
 
+def owner_content(row: dict[str, Any], reacted: list[str]) -> str:
+    """One of the owner's messages as the model reads it, after their reactions to her messages before it."""
+    content = row["content"]
+    if row.get("photo_note"):
+        content = f"{content}\n[Photo: {row['photo_note']}]".strip()
+    if row.get("document_id"):
+        note = document_note(row.get("document_title") or "document.pdf", row.get("document_pages"),
+                             row.get("document_text") or "")
+        content = f"{content}\n{note}".strip()
+    return "\n".join(part for part in [*reacted, reply_note(row), content] if part).strip()
+
+
+def her_messages(content: str, picture: str | None) -> list[dict[str, Any]]:
+    """One of her replies as the model reads it. Her pictures appear as the create_image calls they were, so she
+    learns to call the tool again rather than to write a picture out in words."""
+    if not picture:
+        return [{"role": "assistant", "content": content}]
+    return [{"role": "assistant", "content": content, "tool_calls": [picture_call(picture)]},
+            {"role": "tool", "content": PICTURE_SENT}]
+
+
 def model_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The conversation as the chat model reads it: photos and pictures become notes in brackets.
 
@@ -460,38 +542,21 @@ def model_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     messages, said, reacted = [], set(), []
     for row in rows:
-        content = row["content"]
         if row["role"] == "user":
-            if row.get("photo_note"):
-                content = f"{content}\n[Photo: {row['photo_note']}]".strip()
-            if row.get("document_id"):
-                note = document_note(row.get("document_title") or "document.pdf", row.get("document_pages"),
-                                     row.get("document_text") or "")
-                content = f"{content}\n{note}".strip()
-            content = "\n".join(part for part in [*reacted, reply_note(row), content] if part).strip()
+            messages.append({"role": "user", "content": owner_content(row, reacted)})
             reacted = []
-            messages.append({"role": "user", "content": content})
-        else:
-            content = without_written_pictures(content)
-            if row.get("reaction"):
-                said_what = " ".join(content.split())[:80] or "your picture"
-                reacted.append(f'[Reacted {row["reaction"]} to your message: "{said_what}"]')
-            picture = row.get("image_prompt") if row.get("image_kind") == "generated" else None
-            key = " ".join(f"{content} {picture or ''}".split()).casefold()
-            # A reply that came out empty is left out too: an empty turn of hers in the history makes the
-            # next one likelier to be empty.
-            if key in said or not key:
-                continue
+            continue
+        content = without_written_pictures(row["content"])
+        if row.get("reaction"):
+            said_what = " ".join(content.split())[:80] or "your picture"
+            reacted.append(f'[Reacted {row["reaction"]} to your message: "{said_what}"]')
+        picture = row.get("image_prompt") if row.get("image_kind") == "generated" else None
+        key = " ".join(f"{content} {picture or ''}".split()).casefold()
+        # A reply that came out empty is left out too: an empty turn of hers in the history makes the
+        # next one likelier to be empty.
+        if key and key not in said:
             said.add(key)
-            if picture:
-                # Her pictures appear as the create_image calls they were, so she learns to
-                # call the tool again rather than to write a picture out in words.
-                call = {"function": {"name": "create_image", "arguments": {
-                    "description": picture, "include_luna": True, "use_their_photo": False}}}
-                messages.append({"role": "assistant", "content": content, "tool_calls": [call]})
-                messages.append({"role": "tool", "content": "The picture was sent."})
-            else:
-                messages.append({"role": "assistant", "content": content})
+            messages += her_messages(content, picture)
     return messages
 
 
@@ -521,21 +586,34 @@ def written_remembers(text: str) -> tuple[list[dict[str, Any]], str]:
     return calls, WRITTEN_REMEMBER.sub("", text).strip() if calls else text
 
 
+def note_text(written: str) -> str:
+    """A written-out note's text, without its label and quotes."""
+    text = written.strip()
+    text = text[label.end():] if (label := NOTE_LABEL.match(text)) else text
+    text = text[1:] if text[:1] in ('"', "'", "“") else text
+    return (text[:-1] if text[-1:] in ('"', "'", "”") else text).strip()
+
+
 def written_notes(text: str) -> list[dict[str, Any]]:
     """note calls for the notes she wrote out instead of calling the tool."""
-    return [{"function": {"name": "note", "arguments": {"text": match.group(1).strip()}}}
-            for match in WRITTEN_NOTE.finditer(text) if match.group(1).strip()]
+    notes = (note_text(match.group(1)) for match in WRITTEN_NOTE.finditer(text))
+    return [tool_call("note", text=note) for note in notes if note]
+
+
+def picture_call(description: str) -> dict[str, Any]:
+    """A create_image call for a picture of her."""
+    return tool_call("create_image", description=description, include_luna=True, use_their_photo=False)
 
 
 def written_picture(text: str) -> dict[str, Any] | None:
     """A create_image call for a picture she wrote out in brackets, if she did."""
-    tool = WRITTEN_TOOL_PICTURE.search(text)
-    match = WRITTEN_PICTURE.search(text)
-    description = " ".join(((tool.group(1) or tool.group(2)) if tool else match.group(1) if match else "").split())
-    if not description:
-        return None
-    return {"function": {"name": "create_image", "arguments": {
-        "description": description, "include_luna": True, "use_their_photo": False}}}
+    description = ""
+    if tool := WRITTEN_TOOL_PICTURE.search(text):
+        description = (tool.group(1) or "").strip() or tool.group(2)
+    elif match := WRITTEN_PICTURE.search(text):
+        description = match.group(1)
+    description = " ".join(description.split())
+    return picture_call(description) if description else None
 
 
 def normalized_photo(data: bytes) -> bytes:
@@ -601,7 +679,95 @@ def seen_size(data: bytes, side: int) -> bytes:
 
 
 def ago(count: int) -> str:
-    return "just now" if count == 0 else "1 message ago" if count == 1 else f"{count} messages ago"
+    if count == 0:
+        return "just now"
+    return "1 message ago" if count == 1 else f"{count} messages ago"
+
+
+def failure_reason(error: Exception) -> str:
+    """Why a picture did not come out."""
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return f"it took longer than {SociaConfig.IMAGE_TIMEOUT_SECONDS / 60:.0f} minutes"
+    return str(error) or type(error).__name__
+
+
+def same_line(memory: str, wording: str) -> str | None:
+    """The line of her memory with exactly these words."""
+    lines = (line.removeprefix("- ").strip() for line in memory.splitlines())
+    return next((line for line in lines if line.rstrip(".").casefold() == wording.rstrip(".").casefold()), None)
+
+
+def about_herself(fact: str) -> str:
+    """Her own words for her bio, which is about "she"."""
+    fact = re.sub(r"^(?:I'm|I am)\b", "She is", fact)
+    return re.sub(r"^My\b", "Her", re.sub(r"^I\b", "She", fact))
+
+
+@dataclass
+class Turn:
+    """One reply of hers in the making: what she answers, and what came of it so far."""
+
+    companion: dict[str, Any]
+    chat_id: int
+    name: str
+    rows: list[dict[str, Any]]
+    seeing: bool
+    # Whether the owner asked for a picture, so that one she takes is sent.
+    may_draw: bool
+    tools: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    text: str = ""
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    used_apps: list[dict[str, Any]] = field(default_factory=list)
+    noted: list[str] = field(default_factory=list)
+    remembered: list[dict[str, Any]] = field(default_factory=list)
+    reaction: dict[str, Any] | None = None
+    # Her call for a picture, or the one dropped because nobody asked for it.
+    call: dict[str, Any] | None = None
+    dropped: dict[str, Any] | None = None
+    # The picture taken this turn, once she tried to take one.
+    fresh: list[int] | None = None
+    image_id: int | None = None
+    kept: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def love(self) -> str:
+        return self.name or "love"
+
+    def did(self) -> list[tuple[dict[str, Any], str]]:
+        """What she did besides talking, as tool calls with their results."""
+        done = [(tool_call("note", text=note), "Noted. Only you can see it.") for note in self.noted]
+        done += [memory_result(item) for item in self.remembered]
+        if self.reaction:
+            done.append((tool_call("react", emoji=self.reaction["reaction"]), "Your reaction is on their message."))
+        pictures = [item for item in self.kept if not item.get("document")]
+        documents = [item for item in self.kept if item.get("document")]
+        if pictures:
+            done.append((tool_call("save_picture", pictures=len(pictures)), kept_result(pictures)))
+        if documents:
+            done.append((tool_call("save_document", documents=len(documents)), filed_result(documents)))
+        if self.call:
+            done.append((self.call, PICTURE_SENT if self.image_id else "The camera failed."))
+        if self.dropped:
+            done.append((self.dropped, "Not sent: they did not ask for a picture. Answer their photo in words."))
+        return done
+
+
+def memory_result(item: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """A change to her memory, as the call she made and its result."""
+    if item.get("forgot"):
+        return tool_call("forget", fact=item["fact"]), "Forgotten for every chat."
+    result = f"Corrected: it replaces \"{item['replaced']}\"." if item.get("replaced") else "Remembered for every chat."
+    return tool_call("remember", fact=item["fact"]), result
+
+
+def called_tool(function: str, arguments: dict[str, Any]) -> tuple[str, str, bool]:
+    """Which app and tool of it a call of hers uses, and whether it named the tool directly."""
+    key, direct, tool_name = function.partition(DIRECT_SEPARATOR)
+    if direct:
+        return key, tool_name, True
+    app = str(arguments.get("app", "")).lower().removeprefix("luna ").strip()
+    return app, str(arguments.get("tool") or ""), False
 
 
 class Conversation:
@@ -657,52 +823,67 @@ class Conversation:
             await asyncio.to_thread(self.store.title_chat, chat_id, chat_title(text, bool(photos or documents)))
             chat = await asyncio.to_thread(self.store.chat, chat_id)
             yield {"type": "chat", "chat": serialize_chat(chat)}
-            sent_photos = []
-            for index, data in enumerate(photos):
-                data = await asyncio.to_thread(normalized_photo, data)
-                image_id = await asyncio.to_thread(self.store.add_image, chat_id, "photo", self.save_file(data, ".jpg"))
-                last = index == len(photos) - 1 and not documents
-                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", image_id,
-                                               reply_to=reply_to if last else None)
-                sent_photos.append((sent, data))
-                yield {"type": "user", "message": serialize(sent)}
-            for index, (title, data) in enumerate(documents):
-                pages, words = await asyncio.to_thread(read_pdf, data)
-                document_id = await asyncio.to_thread(self.store.add_document, chat_id, self.save_file(data, ".pdf"),
-                                                      clean_title(title), pages or None, words)
-                last = index == len(documents) - 1
-                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", None,
-                                               reply_to=reply_to if last else None, document_id=document_id)
-                yield {"type": "user", "message": serialize(sent)}
-            if not photos and not documents:
-                sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text, None, reply_to=reply_to)
-                yield {"type": "user", "message": serialize(sent)}
+            sent_photos: list[tuple[dict[str, Any], bytes]] = []
+            async for event in self.store_sent(chat_id, text, photos, documents, reply_to, sent_photos):
+                yield event
             if photos:
                 yield {"type": "status", "text": "Looking at your photo" + ("s" if len(photos) > 1 else "")}
             async for event in self.answer(companion, chat_id, name, timezone):
                 yield event
             for sent, data in sent_photos:
-                # She saw the photo itself; a description of it stays for her later replies, which only read text.
-                # The vision model is still loaded, so this takes a second.
-                try:
-                    note = await self.ollama.describe_photo(data)
-                except Exception as error:  # noqa: BLE001 - later replies go without it
-                    logger.warning("Could not describe the photo: %s", error)
-                    note = "(the photo did not load for you)"
-                people = await asyncio.to_thread(self.faces_in, data, companion, name or "love")
-                if people:
-                    note = f"{note} {people}"
-                await asyncio.to_thread(self.store.set_photo_note, sent["id"], note)
-            if self.saw:
-                # The vision model took the chat model's place on the GPU: swap back while the owner reads.
-                task = asyncio.create_task(self.back_to_chat())
-                self.background.add(task)
-                task.add_done_callback(self.background.discard)
+                await self.note_photo(sent, data, companion, name)
+            self.swap_back()
             if chat["named"] == "":
                 # Her first answer is in: name the chat after how it began.
-                named = await self.name_chat(chat_id, companion["name"], name)
-                if named:
-                    yield {"type": "chat", "chat": serialize_chat(named)}
+                renamed = await self.name_chat(chat_id, companion["name"], name)
+                if renamed:
+                    yield {"type": "chat", "chat": serialize_chat(renamed)}
+
+    async def store_sent(self, chat_id: int, text: str, photos: list[bytes], documents: list[tuple[str, bytes]],
+                         reply_to: int | None,
+                         sent_photos: list[tuple[dict[str, Any], bytes]]) -> AsyncIterator[dict[str, Any]]:
+        """Store the owner's photos, documents and words as messages, the words with the last one; the photos, as
+        stored, are added to ``sent_photos``."""
+        for index, data in enumerate(photos):
+            data = await asyncio.to_thread(normalized_photo, data)
+            image_id = await asyncio.to_thread(self.store.add_image, chat_id, "photo", self.save_file(data, ".jpg"))
+            last = index == len(photos) - 1 and not documents
+            sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", image_id,
+                                           reply_to=reply_to if last else None)
+            sent_photos.append((sent, data))
+            yield {"type": "user", "message": serialize(sent)}
+        for index, (title, data) in enumerate(documents):
+            pages, words = await asyncio.to_thread(read_pdf, data)
+            document_id = await asyncio.to_thread(self.store.add_document, chat_id, self.save_file(data, ".pdf"),
+                                                  clean_title(title), pages or None, words)
+            last = index == len(documents) - 1
+            sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text if last else "", None,
+                                           reply_to=reply_to if last else None, document_id=document_id)
+            yield {"type": "user", "message": serialize(sent)}
+        if not photos and not documents:
+            sent = await asyncio.to_thread(self.store.add_message, chat_id, "user", text, None, reply_to=reply_to)
+            yield {"type": "user", "message": serialize(sent)}
+
+    async def note_photo(self, sent: dict[str, Any], data: bytes, companion: dict[str, Any], name: str) -> None:
+        """Keep a description of a photo she saw, for her later replies, which only read text. The vision model is
+        still loaded, so this takes a second."""
+        try:
+            note = await self.ollama.describe_photo(data)
+        except Exception as error:  # noqa: BLE001 - later replies go without it
+            logger.warning("Could not describe the photo: %s", error)
+            note = "(the photo did not load for you)"
+        people = await asyncio.to_thread(self.faces_in, data, companion, name or "love")
+        if people:
+            note = f"{note} {people}"
+        await asyncio.to_thread(self.store.set_photo_note, sent["id"], note)
+
+    def swap_back(self) -> None:
+        """After a reply that looked at pictures, the vision model has the chat model's place on the GPU: swap
+        back while the owner reads."""
+        if self.saw:
+            task = asyncio.create_task(self.back_to_chat())
+            self.background.add(task)
+            task.add_done_callback(self.background.discard)
 
     async def resend(self, companion: dict[str, Any], chat_id: int, message_id: int, name: str,
                      timezone: str | None) -> AsyncIterator[dict[str, Any]]:
@@ -715,10 +896,7 @@ class Conversation:
             yield {"type": "chat", "chat": serialize_chat(chat)}
             async for event in self.answer(companion, chat_id, name, timezone):
                 yield event
-            if self.saw:
-                task = asyncio.create_task(self.back_to_chat())
-                self.background.add(task)
-                task.add_done_callback(self.background.discard)
+            self.swap_back()
 
     async def choose_app_tools(self, rows: list[dict[str, Any]], running: list[Any], her: str,
                                name: str) -> tuple[Any, list[dict[str, Any]]] | None:
@@ -893,227 +1071,245 @@ class Conversation:
 
     async def answer(self, companion: dict[str, Any], chat_id: int, name: str,
                      timezone: str | None) -> AsyncIterator[dict[str, Any]]:
-        rows = await asyncio.to_thread(self.store.recent, chat_id, SociaConfig.HISTORY_MESSAGES)
-        chat = await asyncio.to_thread(self.store.chat, chat_id)
-        notes = (chat or {}).get("notes") or ""
-        if sees_pictures(rows):
-            # The vision model does not keep a secret as her chat model does: it told the owner the one she
-            # picked for a guessing game while answering a photo. Her notes wait for her next text reply.
-            notes = ""
-        owner = await asyncio.to_thread(self.store.owner_profile)
-        if self.recall is not None and companion.get("memory"):
-            # Her core memories, and the details your message is about (app/recall.py).
-            said = (rows[-1]["content"] or "") if rows and rows[-1]["role"] == "user" else ""
-            try:
-                companion = {**companion, "memory": await self.recall.memory(companion, " ".join(said.split()))}
-            except Exception:  # noqa: BLE001 - she reads all of it instead
-                logger.exception("Could not recall by topic")
-        prompt = system_prompt(companion, name, self.now(timezone), await self.looks(companion["id"]), notes,
-                               owner.get("about") or "")
-        tools = TOOLS
-        seeing = self.saw = sees_pictures(rows)
-        # She gets the camera only when the owner's message asks for a picture: a picture takes the GPU for
-        # minutes, and "imma send you two images" got one nobody asked for.
-        may_draw = (any(asks_for_picture(row["content"] or "", seeing) for row in unanswered(rows))
-                    or (not seeing and follows_picture_talk(rows)))
-        if not may_draw:
-            tools = [tool for tool in TOOLS if tool["function"]["name"] != "create_image"]
-        if seeing:
-            # A photo, or a question about one: the vision model looks at the pictures and answers as her,
-            # with the last few messages that fit beside them.
-            rows = rows[-SociaConfig.PHOTO_HISTORY_MESSAGES:]
-            prompt += SEEING.format(name=name or "love")
-        elif self.apps:
-            try:
-                running = await self.apps.running()
-            except Exception:  # noqa: BLE001 - she answers without the apps
-                logger.exception("Could not reach the Luna apps")
-                running = []
-            if running:
-                prompt += apps_prompt(running, name or "love")
-                tools = [*TOOLS, *app_tools_spec([app.key for app in running])]
-                chosen = await self.choose_app_tools(rows, running, companion["name"], name or "love")
-                if chosen:
-                    app, specs = chosen
-                    tools = [*tools, *specs]
-                    functions = ", ".join(spec["function"]["name"] for spec in specs)
-                    prompt += CHOSEN_APP.format(name=name or "love", app=app.name, functions=functions)
-        messages = [{"role": "system", "content": prompt}, *with_secret_nudge(model_messages(rows), notes)]
-        if seeing:
-            # The vision model swaps in while the face models load and read the pictures beside it.
-            swapping = asyncio.create_task(self.ollama.to_vision())
-            messages = await asyncio.to_thread(self.with_pictures, messages, rows, companion, name or "love")
-            try:
-                await swapping
-            except Exception as error:  # noqa: BLE001 - the reply loads it instead
-                logger.warning("Could not start loading the vision model: %s", error)
-        text, calls, used_apps = "", [], []
+        turn = await self.prepare(companion, chat_id, name, timezone)
         try:
-            for _ in range(MAX_APP_ROUNDS + 1):
-                said, asked, shown = "", [], 0
-                pieces = self.ollama.chat(messages, tools, seeing=seeing)
-                async for piece in self.reply_or_retry(pieces, messages, tools, seeing):
-                    if "text" in piece:
-                        said += piece["text"]
-                        # A tool call she writes out as text never reaches the page.
-                        out = shown_part(said, shown)
-                        if out:
-                            shown += len(out)
-                            yield {"type": "text", "text": out}
-                    asked += piece.get("tool_calls", [])
-                # The held-back tail, unless a written tool call starts in it.
-                rest = said[shown:]
-                if rest and not CALL_MARKER.search(rest):
-                    yield {"type": "text", "text": rest}
-                if not asked and CALL_MARKER.search(said):
-                    asked, said = written_calls(said)
-                text += said
-                app_calls = [c for c in asked if is_app_call((c.get("function") or {}).get("name") or "")]
-                calls += [c for c in asked if c not in app_calls]
-                if not app_calls or not self.apps:
-                    break
-                # She used an app: run it, show her the answer, and let her go on.
-                results = []
-                for call in app_calls:
-                    arguments = call["function"].get("arguments") or {}
-                    if isinstance(arguments, str):
-                        arguments = json.loads(arguments or "{}")
-                    function = call["function"]["name"]
-                    key, direct, tool_name = function.partition(DIRECT_SEPARATOR)
-                    if not direct:
-                        key, tool_name = str(arguments.get("app", "")).lower().removeprefix("luna ").strip(), str(arguments.get("tool") or "")
-                    app = APPS.get(key)
-                    yield {"type": "status", "text": f"Using {app.name if app else 'an app'}"}
-                    results.append({"role": "tool", "content": await self.apps.handle(function, arguments)})
-                    used = {"app": app.key, "tool": tool_name} if app else None
-                    if used and (direct or function == "use_app") and used not in used_apps:
-                        # Shown under her reply, so the owner sees what she did.
-                        used_apps.append(used)
-                messages = [*messages, {"role": "assistant", "content": said, "tool_calls": app_calls}, *results]
+            async for event in self.speak(turn):
+                yield event
         except Exception as error:  # noqa: BLE001 - shown in the chat
             logger.exception("Chat model failed")
             yield {"type": "error", "text": f"{companion['name']} could not answer: {error}"}
             return
-
-        image_id = None
-        reacted, text = written_reactions(text)
-        typed, text = written_remembers(text)
-        calls = [*calls, *reacted, *typed]
-        noted = await self.write_notes(chat_id, [*calls, *written_notes(text)])
-        remembered = await self.remember(companion["id"], calls)
-        remembered += await self.forget(companion["id"], calls)
-        if remembered:
-            yield {"type": "remembered", "facts": [item["fact"] for item in remembered]}
-        reaction = await self.react(calls, rows)
-        if reaction:
-            yield {"type": "reaction", **reaction}
-        call = next((c for c in calls if (c.get("function") or {}).get("name") == "create_image"), None)
-        if call is None:
-            call = written_picture(text)
-        text = without_written_pictures(text)
-        dropped = None
-        if not may_draw and call is not None:
-            # A picture nobody asked for, in a call she typed out: dropped, her words stay.
-            logger.info("Dropped a picture she was not asked for")
-            dropped, call = call, None
-        if (call is None and may_draw and rows and not rows[-1].get("image_id")
-                and (PICTURE_PROMISE.search(text) or PICTURE_TALK.search(text))):
-            # She said a picture is coming but did not take it: ask what she meant to send, and take that. Any
-            # picture talk counts, once she was asked: "Clicked! Here's your photo!" (23 November) matched no
-            # promise phrase, and the check below answers NONE when her words send nothing.
-            call = await self.promised_picture(companion["name"], name, rows, text)
-        fresh: list[int] | None = None  # The picture taken this turn, once she tried to take one.
-        if call:
-            arguments = call["function"].get("arguments") or {}
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments or "{}")
-            yield {"type": "image_started"}
-            fresh = []
-            try:
-                image_id = await self.picture(companion["id"], chat_id, arguments)
-                fresh.append(image_id)
-                yield {"type": "image", "url": f"/api/images/{image_id}"}
-            except Exception as error:  # noqa: BLE001 - shown in the chat
-                logger.exception("Image failed")
-                reason = (f"it took longer than {SociaConfig.IMAGE_TIMEOUT_SECONDS / 60:.0f} minutes"
-                          if isinstance(error, (TimeoutError, asyncio.TimeoutError)) else str(error) or type(error).__name__)
-                yield {"type": "error", "text": f"The picture did not come out: {reason}"}
-        # After the picture: "take a selfie and save it in Visia" saves the new one, and nothing older if it failed.
-        kept = await self.save_pictures(companion, calls, rows, fresh)
-        if kept:
-            yield {"type": "kept", "pictures": kept}
-        if wants_documents_saved(calls, rows):
-            yield {"type": "status", "text": "Saving it in Luna Lexia"}
-            filed = await self.save_documents(calls, rows)
-            yield {"type": "filed", "documents": filed}
-            kept = [*kept, *filed]
-        if not text.strip() and (call or reaction or noted or dropped or remembered or kept):
-            # She only sent a picture, a reaction or a note; let her say something with it.
-            used, results = [], []
-            for note in noted:
-                used.append({"function": {"name": "note", "arguments": {"text": note}}})
-                results.append({"role": "tool", "content": "Noted. Only you can see it."})
-            for item in remembered:
-                if item.get("forgot"):
-                    used.append({"function": {"name": "forget", "arguments": {"fact": item["fact"]}}})
-                    results.append({"role": "tool", "content": "Forgotten for every chat."})
-                    continue
-                used.append({"function": {"name": "remember", "arguments": {"fact": item["fact"]}}})
-                results.append({"role": "tool", "content": f"Corrected: it replaces \"{item['replaced']}\"." if item.get("replaced")
-                                else "Remembered for every chat."})
-            if reaction:
-                used.append({"function": {"name": "react", "arguments": {"emoji": reaction["reaction"]}}})
-                results.append({"role": "tool", "content": "Your reaction is on their message."})
-            pictures = [item for item in kept if not item.get("document")]
-            documents = [item for item in kept if item.get("document")]
-            if pictures:
-                used.append({"function": {"name": "save_picture", "arguments": {"pictures": len(pictures)}}})
-                results.append({"role": "tool", "content": kept_result(pictures)})
-            if documents:
-                used.append({"function": {"name": "save_document", "arguments": {"documents": len(documents)}}})
-                results.append({"role": "tool", "content": filed_result(documents)})
-            if call:
-                used.append(call)
-                results.append({"role": "tool", "content": "The picture was sent." if image_id else "The camera failed."})
-            if dropped:
-                used.append(dropped)
-                results.append({"role": "tool", "content": "Not sent: they did not ask for a picture. Answer their "
-                                                           "photo in words."})
-            follow = [*messages, {"role": "assistant", "content": "", "tool_calls": used}, *results]
-            try:
-                async for piece in self.ollama.chat(follow, seeing=seeing):
-                    if "text" in piece:
-                        text += piece["text"]
-                        yield {"type": "text", "text": piece["text"]}
-            except Exception:  # noqa: BLE001 - the picture or reaction alone is enough
-                logger.exception("Caption failed")
-
-        if self.rememberer is not None and not seeing and rows and rows[-1]["role"] == "user":
-            # What this turn taught her, besides what her remember tool saved: shown with it under her reply.
-            yours = rows[-1]
-            before = next((r["content"] or "" for r in reversed(rows[:-1]) if r["role"] != "user"), "")
-            try:
-                learnt = await self.rememberer.after_turn(companion["id"], " ".join(before.split()),
-                                                          " ".join((yours["content"] or "").split()),
-                                                          " ".join(text.split()))
-            except Exception:  # noqa: BLE001 - her reply stands without it
-                logger.exception("Remembering after the turn failed")
-                learnt = []
-            known = {item["fact"] for item in remembered}
-            new = [{key: item[key] for key in ("about", "fact", "replaced") if key in item}
-                   for item in learnt if item["fact"] not in known]
-            if new:
-                remembered = [*remembered, *new]
-                yield {"type": "remembered", "facts": [item["fact"] for item in remembered]}
-
-        saved = await asyncio.to_thread(self.store.add_message, chat_id, "luna", text.strip(), image_id, None, used_apps,
-                                        remembered or None)
+        for part in (self.note_down, self.take_picture, self.keep_things, self.say_something, self.learn):
+            async for event in part(turn):
+                yield event
+        saved = await asyncio.to_thread(self.store.add_message, chat_id, "luna", turn.text.strip(), turn.image_id, None,
+                                        turn.used_apps, turn.remembered or None)
         if self.recall is not None:
             # Sorting new lines and forgetting the weakest, after she has answered.
             task = asyncio.create_task(self.recall.upkeep(companion["id"]))
             self.upkeeps.add(task)
             task.add_done_callback(self.upkept)
         yield {"type": "done", "message": serialize(saved)}
+
+    async def prepare(self, companion: dict[str, Any], chat_id: int, name: str, timezone: str | None) -> Turn:
+        """Her turn, ready to be answered: what she reads and sees, and her tools."""
+        rows = await asyncio.to_thread(self.store.recent, chat_id, SociaConfig.HISTORY_MESSAGES)
+        chat = await asyncio.to_thread(self.store.chat, chat_id)
+        seeing = sees_pictures(rows)
+        # The vision model does not keep a secret as her chat model does: it told the owner the one she
+        # picked for a guessing game while answering a photo. Her notes wait for her next text reply.
+        notes = "" if seeing else (chat or {}).get("notes") or ""
+        owner = await asyncio.to_thread(self.store.owner_profile)
+        companion = await self.recalled(companion, rows)
+        prompt = system_prompt(companion, name, self.now(timezone), await self.looks(companion["id"]), notes,
+                               owner.get("about") or "")
+        self.saw = seeing
+        # She gets the camera only when the owner's message asks for a picture: a picture takes the GPU for
+        # minutes, and "imma send you two images" got one nobody asked for.
+        may_draw = (any(asks_for_picture(row["content"] or "", seeing) for row in unanswered(rows))
+                    or (not seeing and follows_picture_talk(rows)))
+        tools = TOOLS if may_draw else [tool for tool in TOOLS if tool["function"]["name"] != "create_image"]
+        turn = Turn(companion, chat_id, name, rows, seeing, may_draw, tools)
+        if seeing:
+            # A photo, or a question about one: the vision model looks at the pictures and answers as her,
+            # with the last few messages that fit beside them.
+            turn.rows = rows[-SociaConfig.PHOTO_HISTORY_MESSAGES:]
+            prompt += SEEING.format(name=turn.love)
+        elif self.apps:
+            prompt += await self.offer_apps(turn)
+        turn.messages = [{"role": "system", "content": prompt},
+                         *with_secret_nudge(model_messages(turn.rows), notes)]
+        if seeing:
+            await self.show_pictures(turn)
+        return turn
+
+    async def recalled(self, companion: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Her with her core memories, and the details your message is about (app/recall.py)."""
+        if self.recall is None or not companion.get("memory"):
+            return companion
+        last = last_message(rows)
+        said = (last["content"] or "") if last else ""
+        try:
+            return {**companion, "memory": await self.recall.memory(companion, " ".join(said.split()))}
+        except Exception:  # noqa: BLE001 - she reads all of it instead
+            logger.exception("Could not recall by topic")
+            return companion
+
+    async def offer_apps(self, turn: Turn) -> str:
+        """Give her the owner's running Luna apps as tools; what her prompt says about them."""
+        try:
+            running = await self.apps.running()
+        except Exception:  # noqa: BLE001 - she answers without the apps
+            logger.exception("Could not reach the Luna apps")
+            return ""
+        if not running:
+            return ""
+        prompt = apps_prompt(running, turn.love)
+        turn.tools = [*TOOLS, *app_tools_spec([app.key for app in running])]
+        chosen = await self.choose_app_tools(turn.rows, running, turn.companion["name"], turn.love)
+        if chosen:
+            app, specs = chosen
+            turn.tools = [*turn.tools, *specs]
+            functions = ", ".join(spec["function"]["name"] for spec in specs)
+            prompt += CHOSEN_APP.format(name=turn.love, app=app.name, functions=functions)
+        return prompt
+
+    async def show_pictures(self, turn: Turn) -> None:
+        """Put the pictures in her messages; the vision model swaps in while the face models read them beside it."""
+        swapping = asyncio.create_task(self.ollama.to_vision())
+        turn.messages = await asyncio.to_thread(self.with_pictures, turn.messages, turn.rows, turn.companion, turn.love)
+        try:
+            await swapping
+        except Exception as error:  # noqa: BLE001 - the reply loads it instead
+            logger.warning("Could not start loading the vision model: %s", error)
+
+    async def speak(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        """Her words, using the apps she calls on the way; her other calls wait in ``turn.calls``."""
+        for _ in range(MAX_APP_ROUNDS + 1):
+            heard: dict[str, Any] = {"said": "", "asked": []}
+            async for event in self.hear(turn, heard):
+                yield event
+            said, asked = heard["said"], heard["asked"]
+            if not asked and CALL_MARKER.search(said):
+                asked, said = written_calls(said)
+            turn.text += said
+            app_calls = [call for call in asked if is_app_call(named(call))]
+            turn.calls += [call for call in asked if call not in app_calls]
+            if not app_calls or not self.apps:
+                return
+            # She used an app: run it, show her the answer, and let her go on.
+            results: list[dict[str, Any]] = []
+            async for event in self.use_apps(turn, app_calls, results):
+                yield event
+            turn.messages = [*turn.messages, {"role": "assistant", "content": said, "tool_calls": app_calls}, *results]
+
+    async def hear(self, turn: Turn, heard: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        """One reply of the model as it arrives, without any tool call she writes out: its words go to
+        ``heard["said"]`` and its tool calls to ``heard["asked"]``."""
+        shown = 0
+        pieces = self.ollama.chat(turn.messages, turn.tools, seeing=turn.seeing)
+        async for piece in self.reply_or_retry(pieces, turn.messages, turn.tools, turn.seeing):
+            if "text" in piece:
+                heard["said"] += piece["text"]
+                # A tool call she writes out as text never reaches the page.
+                out = shown_part(heard["said"], shown)
+                if out:
+                    shown += len(out)
+                    yield {"type": "text", "text": out}
+            heard["asked"] += piece.get("tool_calls", [])
+        # The held-back tail, unless a written tool call starts in it.
+        rest = heard["said"][shown:]
+        if rest and not CALL_MARKER.search(rest):
+            yield {"type": "text", "text": rest}
+
+    async def use_apps(self, turn: Turn, calls: list[dict[str, Any]],
+                       results: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+        """Run the app tools she called, their answers into ``results``."""
+        for call in calls:
+            arguments, function = read_arguments(call), named(call)
+            key, tool_name, direct = called_tool(function, arguments)
+            app = APPS.get(key)
+            yield {"type": "status", "text": f"Using {app.name if app else 'an app'}"}
+            results.append({"role": "tool", "content": await self.apps.handle(function, arguments)})
+            used = {"app": app.key, "tool": tool_name} if app else None
+            if used and (direct or function == "use_app") and used not in turn.used_apps:
+                # Shown under her reply, so the owner sees what she did.
+                turn.used_apps.append(used)
+
+    async def note_down(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        """Her notes, what she remembers and forgets, and her reaction."""
+        reacted, turn.text = written_reactions(turn.text)
+        typed, turn.text = written_remembers(turn.text)
+        turn.calls = [*turn.calls, *reacted, *typed]
+        turn.noted = await self.write_notes(turn.chat_id, [*turn.calls, *written_notes(turn.text)])
+        turn.remembered = await self.remember(turn.companion["id"], turn.calls)
+        turn.remembered += await self.forget(turn.companion["id"], turn.calls)
+        if turn.remembered:
+            yield {"type": "remembered", "facts": [item["fact"] for item in turn.remembered]}
+        turn.reaction = await self.react(turn.calls, turn.rows)
+        if turn.reaction:
+            yield {"type": "reaction", **turn.reaction}
+
+    async def wanted_picture(self, turn: Turn) -> dict[str, Any] | None:
+        """The picture she means to send: one she called for, wrote out or promised, if the owner asked for one."""
+        call = first_call(turn.calls, "create_image") or written_picture(turn.text)
+        turn.text = without_written_pictures(turn.text)
+        if call is not None and not turn.may_draw:
+            # A picture nobody asked for, in a call she typed out: dropped, her words stay.
+            logger.info("Dropped a picture she was not asked for")
+            turn.dropped = call
+            return None
+        if call is not None or not turn.may_draw or not turn.rows or turn.rows[-1].get("image_id"):
+            return call
+        # She said a picture is coming but did not take it: ask what she meant to send, and take that. Any
+        # picture talk counts, once she was asked: "Clicked! Here's your photo!" (23 November) matched no
+        # promise phrase, and the check below answers NONE when her words send nothing.
+        if PICTURE_PROMISE.search(turn.text) or PICTURE_TALK.search(turn.text):
+            return await self.promised_picture(turn.companion["name"], turn.name, turn.rows, turn.text)
+        return None
+
+    async def take_picture(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        turn.call = await self.wanted_picture(turn)
+        if not turn.call:
+            return
+        arguments = read_arguments(turn.call)
+        yield {"type": "image_started"}
+        turn.fresh = []
+        try:
+            turn.image_id = await self.picture(turn.companion["id"], turn.chat_id, arguments)
+            turn.fresh.append(turn.image_id)
+            yield {"type": "image", "url": f"/api/images/{turn.image_id}"}
+        except Exception as error:  # noqa: BLE001 - shown in the chat
+            logger.exception("Image failed")
+            yield {"type": "error", "text": f"The picture did not come out: {failure_reason(error)}"}
+
+    async def keep_things(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        """Save pictures in Luna Visia and documents in Luna Lexia. After the picture: "take a selfie and save it in
+        Visia" saves the new one, and nothing older if it failed."""
+        turn.kept = await self.save_pictures(turn.companion, turn.calls, turn.rows, turn.fresh)
+        if turn.kept:
+            yield {"type": "kept", "pictures": turn.kept}
+        if wants_documents_saved(turn.calls, turn.rows):
+            yield {"type": "status", "text": "Saving it in Luna Lexia"}
+            filed = await self.save_documents(turn.calls, turn.rows)
+            yield {"type": "filed", "documents": filed}
+            turn.kept = [*turn.kept, *filed]
+
+    async def say_something(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        """When she only sent a picture, a reaction or a note: let her say something with it."""
+        done = turn.did()
+        if turn.text.strip() or not done:
+            return
+        follow = [*turn.messages,
+                  {"role": "assistant", "content": "", "tool_calls": [call for call, _ in done]},
+                  *({"role": "tool", "content": result} for _, result in done)]
+        try:
+            async for piece in self.ollama.chat(follow, seeing=turn.seeing):
+                if "text" in piece:
+                    turn.text += piece["text"]
+                    yield {"type": "text", "text": piece["text"]}
+        except Exception:  # noqa: BLE001 - the picture or reaction alone is enough
+            logger.exception("Caption failed")
+
+    async def learn(self, turn: Turn) -> AsyncIterator[dict[str, Any]]:
+        """What this turn taught her, besides what her remember tool saved: shown with it under her reply."""
+        yours = last_message(turn.rows)
+        if self.rememberer is None or turn.seeing or yours is None:
+            return
+        before = next((row["content"] or "" for row in reversed(turn.rows[:-1]) if row["role"] != "user"), "")
+        try:
+            learnt = await self.rememberer.after_turn(turn.companion["id"], " ".join(before.split()),
+                                                      " ".join((yours["content"] or "").split()),
+                                                      " ".join(turn.text.split()))
+        except Exception:  # noqa: BLE001 - her reply stands without it
+            logger.exception("Remembering after the turn failed")
+            return
+        known = {item["fact"] for item in turn.remembered}
+        new = [{key: item[key] for key in ("about", "fact", "replaced") if key in item}
+               for item in learnt if item["fact"] not in known]
+        if new:
+            turn.remembered = [*turn.remembered, *new]
+            yield {"type": "remembered", "facts": [item["fact"] for item in turn.remembered]}
 
     def upkept(self, task: asyncio.Task) -> None:
         self.upkeeps.discard(task)
@@ -1135,74 +1331,55 @@ class Conversation:
         """The facts she chose to remember, added to her memory for every chat; the ones that are new, each with
         whom it is about ("them": her memory of you, "me": her bio)."""
         remembered = []
-        for call in calls:
-            if (call.get("function") or {}).get("name") != "remember":
-                continue
-            arguments = call["function"].get("arguments") or {}
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments or "{}")
-                except json.JSONDecodeError:
-                    continue
-            fact = " ".join(str(arguments.get("fact") or arguments.get("text") or "").split())[:SociaConfig.NOTE_CHARS]
-            if not fact:
-                continue
+        for arguments in calls_of(calls, "remember"):
+            fact = fact_of(arguments)
             about_her = str(arguments.get("about") or "").lower() == "me"
-            if about_her:
-                # About herself: into her bio (which is about "she"), so she says the same next time.
-                fact = re.sub(r"^(?:I'm|I am)\b", "She is", fact)
-                fact = re.sub(r"^My\b", "Her", re.sub(r"^I\b", "She", fact))
-            keep, replaces = await self.placement(companion_id, "her" if about_her else "you", fact)
-            if not keep:
-                continue
-            if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
-                remembered.append({"about": "them", "fact": fact, "replaced": replaces})
-                continue
-            if about_her:
-                if await asyncio.to_thread(self.store.add_to_bio, companion_id, [fact], SociaConfig.ABOUT_CHARS):
-                    remembered.append({"about": "me", "fact": fact})
-            elif await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS):
-                remembered.append({"about": "them", "fact": fact})
+            saved = await self.remember_fact(companion_id, about_herself(fact) if about_her else fact, about_her)
+            if saved:
+                remembered.append(saved)
         return remembered
+
+    async def remember_fact(self, companion_id: int, fact: str, about_her: bool) -> dict[str, str] | None:
+        """One fact into her memory, or into her bio when it is about herself, so she says the same next time; None
+        when she has it."""
+        if not fact:
+            return None
+        keep, replaces = await self.placement(companion_id, "her" if about_her else "you", fact)
+        if not keep:
+            return None
+        if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
+            return {"about": "them", "fact": fact, "replaced": replaces}
+        if about_her:
+            added = await asyncio.to_thread(self.store.add_to_bio, companion_id, [fact], SociaConfig.ABOUT_CHARS)
+        else:
+            added = await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS)
+        if not added:
+            return None
+        return {"about": "me" if about_her else "them", "fact": fact}
 
     async def forget(self, companion_id: int, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The lines of her memory she was told are wrong and forgot, found by their words or meaning; each shown
         under her reply as forgotten, so the owner can put it back."""
         forgot = []
-        for call in calls:
-            if (call.get("function") or {}).get("name") != "forget":
-                continue
-            arguments = call["function"].get("arguments") or {}
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments or "{}")
-                except json.JSONDecodeError:
-                    continue
-            wording = " ".join(str(arguments.get("fact") or arguments.get("text") or "").split())[:SociaConfig.NOTE_CHARS]
-            companion = await asyncio.to_thread(self.store.companion, companion_id)
-            if not wording or companion is None:
-                continue
-            line = await self.rememberer.find_line(companion, wording) if self.rememberer is not None else None
-            if line is None:
-                line = next((l.removeprefix("- ").strip() for l in (companion.get("memory") or "").splitlines()
-                             if l.removeprefix("- ").strip().rstrip(".").casefold() == wording.rstrip(".").casefold()), None)
+        for arguments in calls_of(calls, "forget"):
+            line = await self.line_meant(companion_id, fact_of(arguments))
             if line and await asyncio.to_thread(self.store.forget_line, companion_id, line):
                 logger.info("Forgot, as told: %s", line)
                 forgot.append({"about": "them", "fact": line, "forgot": True})
         return forgot
 
+    async def line_meant(self, companion_id: int, wording: str) -> str | None:
+        """The line of her memory ``wording`` is about, by meaning or by its exact words."""
+        companion = await asyncio.to_thread(self.store.companion, companion_id)
+        if not wording or companion is None:
+            return None
+        line = await self.rememberer.find_line(companion, wording) if self.rememberer is not None else None
+        return line if line is not None else same_line(companion.get("memory") or "", wording)
+
     async def write_notes(self, chat_id: int, calls: list[dict[str, Any]]) -> list[str]:
         """What she wrote down with note, added to the chat's private notes."""
         noted = []
-        for call in calls:
-            if (call.get("function") or {}).get("name") != "note":
-                continue
-            arguments = call["function"].get("arguments") or {}
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments or "{}")
-                except json.JSONDecodeError:
-                    continue
+        for arguments in calls_of(calls, "note"):
             note = " ".join(str(arguments.get("text") or "").split())[:SociaConfig.NOTE_CHARS]
             if note:
                 await asyncio.to_thread(self.store.add_note, chat_id, note, SociaConfig.NOTES_CHARS)
@@ -1215,103 +1392,76 @@ class Conversation:
         and she only said she would: among their hidden images, unless the owner asked for their gallery. Each picture
         with its Visia name, whether it is hidden, or the error. ``fresh`` is the picture she took this turn, when she
         tried to take one: then that is what is saved, and nothing older if it did not come out."""
-        call = next((c for c in calls if (c.get("function") or {}).get("name") == "save_picture"), None)
-        last = rows[-1] if rows and rows[-1]["role"] == "user" else None
+        call, last = first_call(calls, "save_picture"), last_message(rows)
         if call is None and not (last and asks_to_keep(last["content"] or "", bool(last.get("image_id")))):
             return []
-        arguments = (call or {}).get("function", {}).get("arguments") or {}
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments or "{}")
-            except json.JSONDecodeError:
-                arguments = {}
-        try:
-            count = min(max(int(arguments.get("pictures") or 1), 1), SociaConfig.PHOTOS_SEEN)
-        except (TypeError, ValueError):
-            count = 1
-        # Hidden unless the owner's own words ask for the gallery: her say alone never makes a picture visible.
-        hidden = not (last and wants_gallery(last["content"] or ""))
         if fresh is not None:
             pictures = [{"image_id": image_id} for image_id in fresh]
             if not pictures:
                 return [{"error": "The picture did not come out, so there was nothing new to save."}]
         else:
+            count = how_many(arguments_of(call) or {}, "pictures")
             pictures = [row for row in reversed(rows) if row.get("image_id")][:count]
         if not pictures:
             return [{"error": "There is no picture in this chat to save."}]
-        kept = []
-        for row in pictures:
-            url = f"/api/images/{row['image_id']}"
-            if hidden and row.get("image_visia_hidden"):
-                kept.append({"url": url, "name": row["image_visia_hidden"], "hidden": True, "already": True})
-                continue
-            image = await asyncio.to_thread(self.store.image, row["image_id"])
-            path = self.config.images_dir / image["file"] if image else None
-            if self.vault is None or path is None or not path.exists():
-                kept.append({"url": url, "error": "That picture could not be saved here."})
-                continue
-            try:
-                answer = await self.vault.keep(await asyncio.to_thread(path.read_bytes), picture_name(image, companion["name"]),
-                                               picture_tags(image, companion["name"]), hidden)
-            except VisiaError as error:
-                kept.append({"url": url, "error": str(error)})
-                continue
-            if hidden:
-                await asyncio.to_thread(self.store.set_visia_hidden, row["image_id"], answer["name"])
-                row["image_visia_hidden"] = answer["name"]
-            kept.append({"url": url, "name": answer["name"], "hidden": hidden,
-                         **({"already": True} if answer.get("status") == "duplicate" else {})})
-        return kept
+        hidden = stays_hidden(last)
+        return [await self.save_picture(companion, row, hidden) for row in pictures]
+
+    async def save_picture(self, companion: dict[str, Any], row: dict[str, Any], hidden: bool) -> dict[str, Any]:
+        """Save one picture in Luna Visia, unless it is among the hidden images already."""
+        url = f"/api/images/{row['image_id']}"
+        if hidden and row.get("image_visia_hidden"):
+            return {"url": url, "name": row["image_visia_hidden"], "hidden": True, "already": True}
+        image = await asyncio.to_thread(self.store.image, row["image_id"])
+        path = self.config.images_dir / image["file"] if image else None
+        if self.vault is None or path is None or not path.exists():
+            return {"url": url, "error": "That picture could not be saved here."}
+        try:
+            answer = await self.vault.keep(await asyncio.to_thread(path.read_bytes), picture_name(image, companion["name"]),
+                                           picture_tags(image, companion["name"]), hidden)
+        except VisiaError as error:
+            return {"url": url, "error": str(error)}
+        if hidden:
+            await asyncio.to_thread(self.store.set_visia_hidden, row["image_id"], answer["name"])
+            row["image_visia_hidden"] = answer["name"]
+        return {"url": url, "name": answer["name"], "hidden": hidden,
+                **({"already": True} if answer.get("status") == "duplicate" else {})}
 
     async def save_documents(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Save the documents (or photos of documents) the owner sent last in Luna Lexia: among their hidden
         documents, unless their own words ask for their library. Each with its Lexia name, or the error."""
-        call = next((c for c in calls if (c.get("function") or {}).get("name") == "save_document"), None)
-        arguments = (call or {}).get("function", {}).get("arguments") or {}
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments or "{}")
-            except json.JSONDecodeError:
-                arguments = {}
-        try:
-            count = min(max(int(arguments.get("documents") or 1), 1), SociaConfig.PHOTOS_SEEN)
-        except (TypeError, ValueError):
-            count = 1
-        last = rows[-1] if rows and rows[-1]["role"] == "user" else None
-        hidden = not (last and wants_gallery(last["content"] or ""))
+        count = how_many(arguments_of(first_call(calls, "save_document")) or {}, "documents")
+        hidden = stays_hidden(last_message(rows))
         sent = [row for row in reversed(rows) if row["role"] == "user"
                 and (row.get("document_id") or (row.get("image_id") and row.get("image_kind") == "photo"))][:count]
         if not sent:
             return [{"document": True, "error": "They have not sent a document or a photo of one in this chat."}]
-        filed = []
-        for row in sent:
-            if row.get("document_id"):
-                kind, row_id = "document", row["document_id"]
-                stored = await asyncio.to_thread(self.store.document, row_id)
-                name, already = (stored or {}).get("title"), row.get("document_lexia_hidden")
-                url = f"/api/documents/{row_id}"
-            else:
-                kind, row_id = "image", row["image_id"]
-                stored = await asyncio.to_thread(self.store.image, row_id)
-                name, already = picture_name(stored or {}), row.get("image_lexia_hidden")
-                url = f"/api/images/{row_id}"
-            if hidden and already:
-                filed.append({"document": True, "url": url, "name": already, "hidden": True, "already": True})
-                continue
-            path = self.config.images_dir / stored["file"] if stored else None
-            if self.lexia is None or path is None or not path.exists():
-                filed.append({"document": True, "url": url, "error": "That document could not be saved here."})
-                continue
-            try:
-                answer = await self.lexia.keep(await asyncio.to_thread(path.read_bytes), name, hidden)
-            except LexiaError as error:
-                filed.append({"document": True, "url": url, "error": str(error)})
-                continue
-            if hidden:
-                await asyncio.to_thread(self.store.set_lexia_hidden, kind, row_id, answer["name"])
-            filed.append({"document": True, "url": url, "name": answer["name"], "title": answer.get("title"),
-                          "hidden": hidden, **({"already": True} if answer.get("status") == "duplicate" else {})})
-        return filed
+        return [{"document": True, **await self.save_document(row, hidden)} for row in sent]
+
+    async def save_document(self, row: dict[str, Any], hidden: bool) -> dict[str, Any]:
+        """Save one document, or photo of one, in Luna Lexia, unless it is among the hidden documents already."""
+        if row.get("document_id"):
+            kind, row_id = "document", row["document_id"]
+            stored = await asyncio.to_thread(self.store.document, row_id)
+            name, already = (stored or {}).get("title"), row.get("document_lexia_hidden")
+        else:
+            kind, row_id = "image", row["image_id"]
+            stored = await asyncio.to_thread(self.store.image, row_id)
+            name, already = picture_name(stored or {}), row.get("image_lexia_hidden")
+        url = f"/api/{kind}s/{row_id}"
+        if hidden and already:
+            return {"url": url, "name": already, "hidden": True, "already": True}
+        path = self.config.images_dir / stored["file"] if stored else None
+        if self.lexia is None or path is None or not path.exists():
+            return {"url": url, "error": "That document could not be saved here."}
+        try:
+            answer = await self.lexia.keep(await asyncio.to_thread(path.read_bytes), name, hidden)
+        except LexiaError as error:
+            return {"url": url, "error": str(error)}
+        if hidden:
+            await asyncio.to_thread(self.store.set_lexia_hidden, kind, row_id, answer["name"])
+        return {"url": url, "name": answer["name"], "title": answer.get("title"), "hidden": hidden,
+                **({"already": True} if answer.get("status") == "duplicate" else {})}
 
     async def react(self, calls: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Her reaction on the owner's last message, if she called react with one she has; else None."""
@@ -1346,8 +1496,7 @@ class Conversation:
         answer = answer.strip().strip('"')
         if len(answer) < 20 or answer.upper().startswith("NONE"):
             return None
-        return {"function": {"name": "create_image", "arguments": {
-            "description": answer, "include_luna": True, "use_their_photo": False}}}
+        return picture_call(answer)
 
     async def picture(self, companion_id: int, chat_id: int, arguments: dict[str, Any]) -> int:
         description = plain_description(arguments.get("description")) or "a cosy selfie"

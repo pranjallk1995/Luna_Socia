@@ -328,23 +328,26 @@ class Rememberer:
         close = [int(index) for index in order[:JUDGED_LINES] if scores[index] >= MAYBE_SAME]
         if not close:
             return "", None
+        by_closeness = f"{best:.2f}" if best >= SAME_FACT else ""
         if self.complete is None:
-            return (f"{best:.2f}" if best >= SAME_FACT else ""), None
+            return by_closeness, None
         new = fact.removeprefix("- ").strip()
         try:
-            for index in close:
-                answer = await self.complete(SAME_PROMPT.format(new=new, known=texts[index]))
-                if answer.strip().upper().startswith("YES"):
-                    return f"{float(scores[index]):.2f}, same as {texts[index]!r}", None
-            if corrections:
-                for index in close:
-                    answer = await self.complete(UPDATE_PROMPT.format(new=new, known=texts[index]))
-                    if answer.strip().upper().startswith("YES"):
-                        return "", index
+            same = await self.first_yes(SAME_PROMPT, new, close, texts)
+            if same is not None:
+                return f"{float(scores[same]):.2f}, same as {texts[same]!r}", None
+            return "", await self.first_yes(UPDATE_PROMPT, new, close, texts) if corrections else None
         except Exception:  # noqa: BLE001 - closeness alone decides then
             logger.exception("Could not ask whether a fact is one she has")
-            return (f"{best:.2f}" if best >= SAME_FACT else ""), None
-        return "", None
+            return by_closeness, None
+
+    async def first_yes(self, prompt: str, new: str, close: list[int], texts: list[str]) -> int | None:
+        """The first of the close lines for which her chat model answers yes."""
+        for index in close:
+            answer = await self.complete(prompt.format(new=new, known=texts[index]))
+            if answer.strip().upper().startswith("YES"):
+                return index
+        return None
 
     async def find_line(self, companion: dict[str, Any], wording: str) -> str | None:
         """The line of her memory she means by ``wording``: the same words, or else the closest by meaning, if
@@ -374,41 +377,49 @@ class Rememberer:
     async def after_turn(self, companion_id: int, before: str, message: str, reply: str) -> list[dict[str, Any]]:
         """What this turn taught her: each fact saved, about them ("them") or herself ("me"), with how sure the
         neuron was. ``before`` is her line before your message."""
-        sides = [("you", "them", before, message), ("her", "me", message, reply)]
-        sides = [side for side in sides if side[3].strip()]
+        sides = [("you", before, message), ("her", message, reply)]
+        sides = [side for side in sides if side[2].strip()]
         if not sides:
             return []
-        texts = [query(who, text) for who, _, _, text in sides] + [prior or CONTEXT_START for _, _, prior, _ in sides]
+        texts = [query(who, text) for who, _, text in sides] + [prior or CONTEXT_START for _, prior, _ in sides]
         vectors = await asyncio.to_thread(self.embedder.vectors, texts)
         saved = []
-        for index, (who, about, prior, text) in enumerate(sides):
-            features = np.concatenate([vectors[index], vectors[len(sides) + index]])
-            sure = self.neurons[who].proba(features)
+        for index, (who, prior, text) in enumerate(sides):
+            sure = self.neurons[who].proba(np.concatenate([vectors[index], vectors[len(sides) + index]]))
             if sure < self.neurons[who].threshold:
                 continue
-            fact = await self.write(who, prior, text)
-            if not fact:
-                continue
-            # About you, from your words (her line before only helps read a short answer); about her, from hers.
-            if not grounded(fact, text, prior if who == "you" else ""):
-                logger.info("Not in the chat, dropped: %s", fact)
-                continue
-            companion = await asyncio.to_thread(self.store.companion, companion_id)
-            if companion is None:
-                return saved
-            placed = await self.placed(companion, who, [fact])
-            if not placed:
-                continue
-            replaces = placed[0][1]
-            if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
-                logger.info("Corrected about %s (%.2f): %r to %s", about, sure, replaces, fact)
-                saved.append({"about": about, "fact": fact, "sure": round(sure, 2), "replaced": replaces})
-                continue
-            if who == "you":
-                added = await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS)
-            else:
-                added = bool(await asyncio.to_thread(self.store.add_to_bio, companion_id, [fact], SociaConfig.ABOUT_CHARS))
-            if added:
-                logger.info("Remembered about %s (%.2f): %s", about, sure, fact)
-                saved.append({"about": about, "fact": fact, "sure": round(sure, 2)})
+            fact = await self.grounded_fact(who, prior, text)
+            learnt = await self.keep(companion_id, who, fact, sure) if fact else None
+            if learnt:
+                saved.append(learnt)
         return saved
+
+    async def grounded_fact(self, who: str, prior: str, text: str) -> str:
+        """The fact one side of the turn says, if it is really in the chat; '' otherwise."""
+        fact = await self.write(who, prior, text)
+        # About you, from your words (her line before only helps read a short answer); about her, from hers.
+        if fact and not grounded(fact, text, prior if who == "you" else ""):
+            logger.info("Not in the chat, dropped: %s", fact)
+            return ""
+        return fact
+
+    async def keep(self, companion_id: int, who: str, fact: str, sure: float) -> dict[str, Any] | None:
+        """Put a new fact in her memory or bio, in the place of the line it corrects; None when she has it."""
+        about = "them" if who == "you" else "me"
+        companion = await asyncio.to_thread(self.store.companion, companion_id)
+        placed = await self.placed(companion, who, [fact]) if companion is not None else []
+        if not placed:
+            return None
+        learnt = {"about": about, "fact": fact, "sure": round(sure, 2)}
+        replaces = placed[0][1]
+        if replaces and await asyncio.to_thread(self.store.correct, companion_id, replaces, fact):
+            logger.info("Corrected about %s (%.2f): %r to %s", about, sure, replaces, fact)
+            return {**learnt, "replaced": replaces}
+        if who == "you":
+            added = await asyncio.to_thread(self.store.remember, companion_id, fact, SociaConfig.MEMORY_CHARS)
+        else:
+            added = bool(await asyncio.to_thread(self.store.add_to_bio, companion_id, [fact], SociaConfig.ABOUT_CHARS))
+        if not added:
+            return None
+        logger.info("Remembered about %s (%.2f): %s", about, sure, fact)
+        return learnt

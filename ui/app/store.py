@@ -201,6 +201,11 @@ LEFT JOIN LATERAL (SELECT count(*) AS chats, max(updated_at) AS last_active FROM
 LEFT JOIN LATERAL (SELECT count(*) AS sources, count(facts) AS read FROM memory_sources
                    WHERE companion_id = c.id AND source <> 'socia') mem ON true"""
 
+# Her memory, held for the transaction that changes it.
+LOCK_MEMORY = "SELECT memory FROM companions WHERE id = %s FOR UPDATE"
+SAVE_MEMORY = "UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s"
+
+
 def without_fact(text: str, about: str, fact: str) -> tuple[str, bool]:
     """Her memory (about "them": a "- fact" line) or her bio (about "me": a sentence) without one fact she
     saved, and whether it was there. Matched as it was saved, ignoring case."""
@@ -373,7 +378,7 @@ class SociaStore:
         ``limit``. False when she already had it."""
         line = "- " + fact.removeprefix("- ").strip()
         with self.connect() as db, db.transaction():
-            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            row = db.execute(LOCK_MEMORY, (companion_id,)).fetchone()
             if row is None:
                 return False
             lines = [l for l in row["memory"].splitlines() if l.strip()]
@@ -382,19 +387,19 @@ class SociaStore:
             lines.append(line)
             while len(lines) > 1 and len("\n".join(lines)) > limit:
                 lines.pop(0)
-            db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s",
+            db.execute(SAVE_MEMORY,
                        ("\n".join(lines), companion_id))
             return True
 
     def correct(self, companion_id: int, old: str, new: str) -> bool:
         """Change a line of her memory to the fact that corrects it, in its place; False if the line is gone."""
         with self.connect() as db, db.transaction():
-            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            row = db.execute(LOCK_MEMORY, (companion_id,)).fetchone()
             if row is None:
                 return False
             memory, found = with_line_replaced(row["memory"], old, new)
             if found:
-                db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s", (memory, companion_id))
+                db.execute(SAVE_MEMORY, (memory, companion_id))
                 # The old line's embedding and sort go with it; recall embeds and sorts the new one.
                 db.execute("DELETE FROM memory_lines WHERE companion_id = %s AND lower(line) = lower(%s)",
                            (companion_id, old.removeprefix("- ").strip()))
@@ -403,12 +408,12 @@ class SociaStore:
     def forget_line(self, companion_id: int, line: str) -> bool:
         """Take one line out of her memory, as she was told it is wrong; False if it is not there."""
         with self.connect() as db, db.transaction():
-            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            row = db.execute(LOCK_MEMORY, (companion_id,)).fetchone()
             if row is None:
                 return False
             memory, found = without_fact(row["memory"], "them", line)
             if found:
-                db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s", (memory, companion_id))
+                db.execute(SAVE_MEMORY, (memory, companion_id))
                 db.execute("DELETE FROM memory_lines WHERE companion_id = %s AND lower(line) = lower(%s)",
                            (companion_id, line.removeprefix("- ").strip()))
             return found
@@ -443,12 +448,12 @@ class SociaStore:
         """Forget these lines from her memory, and drop the rows of lines no longer in it (``keep`` is what is)."""
         gone = {line.casefold() for line in lines}
         with self.connect() as db, db.transaction():
-            row = db.execute("SELECT memory FROM companions WHERE id = %s FOR UPDATE", (companion_id,)).fetchone()
+            row = db.execute(LOCK_MEMORY, (companion_id,)).fetchone()
             if row is None:
                 return
             if gone:
                 kept = [l for l in row["memory"].splitlines() if l.removeprefix("- ").strip().casefold() not in gone]
-                db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s",
+                db.execute(SAVE_MEMORY,
                            ("\n".join(kept), companion_id))
             db.execute("DELETE FROM memory_lines WHERE companion_id = %s AND (line = ANY(%s) OR NOT line = ANY(%s))",
                        (companion_id, lines, keep))
@@ -496,7 +501,7 @@ class SociaStore:
     def merge_memory(self, companion_id: int, memory: str, source_ids: list[int]) -> None:
         """Her new memory, with the chats it was made from marked as merged, in one go."""
         with self.connect() as db, db.transaction():
-            db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s", (memory, companion_id))
+            db.execute(SAVE_MEMORY, (memory, companion_id))
             db.execute("UPDATE memory_sources SET merged = true WHERE id = ANY(%s)", (source_ids,))
 
     def forget_sources(self, companion_id: int) -> int:
@@ -727,7 +732,7 @@ class SociaStore:
             if her is not None and item.get("about") == "them":
                 memory, found = undone(her["memory"] or "", item)
                 if found:
-                    db.execute("UPDATE companions SET memory = %s, updated_at = now() WHERE id = %s",
+                    db.execute(SAVE_MEMORY,
                                (memory, row["companion_id"]))
             elif her is not None:
                 about, found = without_fact(str((her["persona"] or {}).get("about") or ""), "me", item.get("fact") or "")
