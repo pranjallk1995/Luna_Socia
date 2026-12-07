@@ -10,6 +10,7 @@ Later notebooks will hold the training and evaluation work. What to improve next
 | [01_photo_flow](01_photo_flow.py) | you send her a photo: the faces found in it and whose they are, the pictures the vision model sees, her prompt, her reply, the photo's note, the swap back to her chat model |
 | [02_picture_flow](02_picture_flow.py) | she takes a picture: her references, the image model's instruction, the request to Sentia's image service, the latents |
 | [03_remember_training](03_remember_training.py) | teaching her chat model to call `remember` by herself: baseline, your labels, made-up examples in her own words, QLoRA training, the adapter into Ollama, before and after |
+| [05_one_person_once](05_one_person_once.py) | the same person more than once in her pictures: every picture read by face recognition, one up close, the `FACE_MATCH` threshold, each reference before and after the first pass, and a redraw the old way and Socia's guarded way |
 
 ## Start, in VS Code
 

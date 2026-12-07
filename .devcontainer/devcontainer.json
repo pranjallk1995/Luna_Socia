@@ -13,7 +13,8 @@
     "--network", "luna_sentia_network",
     "--env-file", "${localWorkspaceFolder}/notebooks/.socia.env",
     "--gpus", "all",
-    "--volumes-from", "luna_socia-ui-1:ro",
+    // Her data (pictures, references, face models), read-only: the volume Socia's container mounts at /data.
+    "--volume", "luna_socia_data:/data:ro",
     // Training (notebook 03): the base model and adapters, kept between containers.
     "--volume", "luna_socia_training:/training"
   ],
