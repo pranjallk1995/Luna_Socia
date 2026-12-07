@@ -397,6 +397,11 @@ def system_prompt(
     return prompt
 
 
+# Added to a picture's instruction when it is drawn again because someone came out twice (Conversation.drawn).
+EACH_PERSON_ONCE = ("Each person appears exactly once in the picture: no one twice, no twins, clones or copies "
+                    "of the same person, and no second reflection of anyone.")
+
+
 def together_prompt(description: str, luna_pictures: int) -> tuple[str, list[str]]:
     """A picture of her with the owner: her pictures first, then theirs."""
     lunas = image_names(list(range(1, luna_pictures + 1)))
@@ -444,7 +449,8 @@ def image_prompt(
     if with_photo and luna_pictures:
         woman = "the woman from <image2>" if luna_pictures == 1 else "that woman, once,"
         return (
-            f"Add {woman} into <image1>: {description}. Keep <image1>'s scene and people as they are. "
+            f"Add {woman} into <image1>: {description}. Keep <image1>'s scene and people as they are, each "
+            "person once. "
             f"{her} Photorealistic, natural light.",
             order,
         )

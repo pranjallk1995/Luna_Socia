@@ -25,7 +25,7 @@ from app.config import SociaConfig
 from app.faces import Faces, faces_line
 from app.images import ImageService
 from app.ollama import LOOKS_PROMPT, Ollama
-from app.persona import REACTIONS, TOOLS, clean_persona, image_prompt, system_prompt
+from app.persona import EACH_PERSON_ONCE, REACTIONS, TOOLS, clean_persona, image_prompt, system_prompt
 from app.store import SociaStore
 from app.documents import LexiaError, clean_title, document_note, read_pdf
 from app.visia import VisiaError, picture_name, picture_tags
@@ -1007,15 +1007,18 @@ class Conversation:
         and the owner (their photos), or someone else; '' without face recognition."""
         if self.faces is None:
             return ""
-        her = companion["name"]
-        profile = self.config.profile_path(companion["id"])
-        people = {her: [profile, *self.config.references(companion["id"])] if profile.exists() else [],
-                  name: self.config.owner_faces()}
         try:
-            return faces_line(self.faces.who(picture, people), her, name)
+            return faces_line(self.faces.who(picture, self.known_people(companion, name)), companion["name"], name)
         except Exception as error:  # noqa: BLE001 - the vision model looks without it
             logger.warning("Could not read the faces: %s", error)
             return ""
+
+    def known_people(self, companion: dict[str, Any], name: str) -> dict[str, list[Path]]:
+        """The pictures face recognition knows each of them by: hers (her profile picture and her other pictures)
+        and the owner's photos of their face."""
+        profile = self.config.profile_path(companion["id"])
+        return {companion["name"]: [profile, *self.config.references(companion["id"])] if profile.exists() else [],
+                name: self.config.owner_faces()}
 
     def with_pictures(self, messages: list[dict[str, Any]], rows: list[dict[str, Any]], companion: dict[str, Any],
                       name: str) -> list[dict[str, Any]]:
@@ -1256,7 +1259,7 @@ class Conversation:
         yield {"type": "image_started"}
         turn.fresh = []
         try:
-            turn.image_id = await self.picture(turn.companion["id"], turn.chat_id, arguments)
+            turn.image_id = await self.picture(turn.companion, turn.love, turn.chat_id, arguments)
             turn.fresh.append(turn.image_id)
             yield {"type": "image", "url": f"/api/images/{turn.image_id}"}
         except Exception as error:  # noqa: BLE001 - shown in the chat
@@ -1498,7 +1501,8 @@ class Conversation:
             return None
         return picture_call(answer)
 
-    async def picture(self, companion_id: int, chat_id: int, arguments: dict[str, Any]) -> int:
+    async def picture(self, companion: dict[str, Any], love: str, chat_id: int, arguments: dict[str, Any]) -> int:
+        companion_id = companion["id"]
         description = plain_description(arguments.get("description")) or "a cosy selfie"
         # Her pictures, her profile picture among them, drawn at random, the ones used lately less likely
         # (app/poses.py): no one picture of hers sets her face and look in every picture.
@@ -1523,14 +1527,59 @@ class Conversation:
         pictures = {"luna": iter(lunas), "them": iter(them),
                     "photo": iter([self.config.images_dir / photo["file"]] if photo else [])}
         references = [next(pictures[name]).read_bytes() for name in order]
-        # Sentia's image service empties the GPU of Ollama's models first, and leaves it empty after.
-        image = await self.images.generate(prompt, references)
+        image = await self.drawn(prompt, references, self.known_people(companion, love))
         file = await asyncio.to_thread(self.save_file, image, ".png")
         image_id = await asyncio.to_thread(self.store.add_image, chat_id, "generated", file, description)
         if lunas or them:
             await asyncio.to_thread(self.store.add_picture_references, companion_id, image_id,
                                     [path.name for path in lunas] + [OWNER_REFERENCE + path.name for path in them])
         return image_id
+
+    async def drawn(self, prompt: str, references: list[bytes], people: dict[str, list[Path]]) -> bytes:
+        """The picture, with each person in it once, by face recognition before and after the image model draws.
+
+        Before: a reference with someone in it twice is cut down to one of them (Faces.once_each), since the
+        image model copies its references' people. After: a picture with someone in it twice is drawn again, with
+        another seed and told more firmly, up to PICTURE_ATTEMPTS times; if none comes out right, the one with the
+        fewest extra faces is kept. Without face recognition, the first picture is kept as it is.
+        """
+        if self.faces is not None:
+            references = await asyncio.to_thread(self.once_each, references)
+        best, fewest = b"", None
+        for attempt in range(SociaConfig.PICTURE_ATTEMPTS):
+            # Sentia's image service empties the GPU of Ollama's models first, and leaves it empty after; it draws
+            # each picture with a new random seed.
+            image = await self.images.generate(prompt if not attempt else f"{prompt} {EACH_PERSON_ONCE}", references)
+            extra = await asyncio.to_thread(self.extra_faces, image, people)
+            if fewest is None or extra < fewest:
+                best, fewest = image, extra
+            if not extra:
+                break
+            logger.info("Picture %d of %d shows someone twice (%d extra faces)", attempt + 1,
+                        SociaConfig.PICTURE_ATTEMPTS, extra)
+        return best
+
+    def once_each(self, references: list[bytes]) -> list[bytes]:
+        try:
+            return [self.faces.once_each(data) for data in references]
+        except Exception as error:  # noqa: BLE001 - drawn from the references as they are
+            logger.warning("Could not read the references' faces: %s", error)
+            return references
+        finally:
+            # Off the GPU while the image model draws.
+            self.faces.unload()
+
+    def extra_faces(self, image: bytes, people: dict[str, list[Path]]) -> int:
+        """Faces too many in a drawn picture (someone seen twice); 0 without face recognition, or if it fails."""
+        if self.faces is None:
+            return 0
+        try:
+            return self.faces.repeats(image, people)
+        except Exception as error:  # noqa: BLE001 - the picture is kept as it is
+            logger.warning("Could not check the picture's faces: %s", error)
+            return 0
+        finally:
+            self.faces.unload()
 
     async def asked_together(self, chat_id: int) -> bool:
         """Whether the owner's messages she has not answered ask for the two of them in a picture."""

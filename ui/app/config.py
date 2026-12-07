@@ -41,6 +41,10 @@ class SociaConfig:
     # Face prints at least this similar are the same person: her pictures scored 0.60-0.88 against her
     # others, women drawn to look like her 0.30-0.52 (model_evaluations/self_recognition.py).
     FACE_MATCH: ClassVar[float] = 0.55
+    # A picture face recognition finds someone in twice (Sophia drew the owner twice from his split-screen selfie,
+    # 7 December) is drawn again, with another seed and told more firmly, up to this many times in all; about a
+    # minute each. If none comes out right, the one with the fewest extra faces is kept.
+    PICTURE_ATTEMPTS: ClassVar[int] = 3
     # Faces named for one picture, largest first; and photos of the owner's face kept.
     FACES_NAMED: ClassVar[int] = 4
     MAX_OWNER_PHOTOS: ClassVar[int] = 5

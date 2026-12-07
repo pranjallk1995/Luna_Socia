@@ -82,6 +82,81 @@ def overlap_filter(boxes: np.ndarray, scores: np.ndarray, threshold: float) -> l
     return keep
 
 
+def repeated(faces: list[Face], known: dict[str, np.ndarray] | None = None) -> list[list[int]]:
+    """The faces (their indices, largest first) that are one person seen more than once, a group per person.
+
+    Two faces are one person when their prints match each other, or when both match the same known person (her,
+    or the owner) best. In Sophia's picture of 7 December the owner was drawn twice: the two copies matched each
+    other at 0.62, and the owner's photos at 0.89 and 0.64; she matched only herself.
+    """
+    group = list(range(len(faces)))
+
+    def root(i: int) -> int:
+        while group[i] != i:
+            group[i] = group[group[i]]
+            i = group[i]
+        return i
+
+    for i in range(len(faces)):
+        for j in range(i + 1, len(faces)):
+            if float(faces[i].print @ faces[j].print) >= SociaConfig.FACE_MATCH:
+                group[root(j)] = root(i)
+    first_of: dict[str, int] = {}
+    for i, face in enumerate(faces):
+        scores = {name: float((prints @ face.print).max()) for name, prints in (known or {}).items() if len(prints)}
+        best = max(scores, key=scores.get, default=None)
+        if best is not None and scores[best] >= SociaConfig.FACE_MATCH:
+            if best in first_of:
+                group[root(i)] = root(first_of[best])
+            else:
+                first_of[best] = i
+    groups: dict[int, list[int]] = {}
+    for i in range(len(faces)):
+        groups.setdefault(root(i), []).append(i)
+    return [members for members in groups.values() if len(members) > 1]
+
+
+def seam(image: np.ndarray, start: int, end: int, axis: int) -> int:
+    """Where to cut between two faces, in the gap [start, end) of columns (axis 1) or rows (axis 0): at a hard line
+    there, like the border of a split-screen photo, or else halfway."""
+    start, end = max(start, 0), min(end, image.shape[axis])
+    if end - start < 2:
+        return (start + end) // 2
+    gray = image.astype(np.float32).mean(axis=2) if image.ndim == 3 else image.astype(np.float32)
+    # How much each column (or row) differs from the next one, along its whole length.
+    steps = np.abs(np.diff(gray, axis=axis)).mean(axis=1 - axis)
+    gap = steps[start:end - 1]
+    if gap.size and gap.max() > 3 * max(float(np.median(steps)), 1.0):
+        return start + int(gap.argmax()) + 1
+    return (start + end) // 2
+
+
+def one_each(image: np.ndarray, faces: list[Face], groups: list[list[int]]) -> tuple[int, int, int, int]:
+    """The part of a picture (x0, y0, x1, y1) that keeps the largest face of each person seen more than once and
+    cuts the others away: one half of a split-screen selfie of one person twice. A face that cannot be cut away
+    without cutting into the kept one (they overlap both across and down) stays."""
+    height, width = image.shape[:2]
+    x0, y0, x1, y1 = 0, 0, width, height
+    for members in groups:
+        keep = faces[min(members)].box
+        for other in (faces[i].box for i in members if i != min(members)):
+            # The widest gap between the two faces: the other one to the left, right, above or below.
+            gaps = {"left": keep[0] - other[2], "right": other[0] - keep[2],
+                    "top": keep[1] - other[3], "bottom": other[1] - keep[3]}
+            side = max(gaps, key=gaps.get)
+            if gaps[side] <= 0:
+                continue
+            if side == "left":
+                x0 = max(x0, seam(image, int(other[2]), int(keep[0]), 1))
+            elif side == "right":
+                x1 = min(x1, seam(image, int(keep[2]), int(other[0]), 1))
+            elif side == "top":
+                y0 = max(y0, seam(image, int(other[3]), int(keep[1]), 0))
+            else:
+                y1 = min(y1, seam(image, int(keep[3]), int(other[1]), 0))
+    return x0, y0, x1, y1
+
+
 def place(box: tuple[float, float, float, float], width: int) -> str:
     centre = (box[0] + box[2]) / 2 / width
     return "left" if centre < 0.4 else "right" if centre > 0.6 else "middle"
@@ -256,6 +331,32 @@ class Faces:
                         name, best = person, score
             matches.append(Match(name if best >= SociaConfig.FACE_MATCH else None, round(best, 2), place(face.box, width)))
         return matches
+
+    # Each person once
+
+    def once_each(self, data: bytes) -> bytes:
+        """A reference picture with each person in it once: when someone is in it twice (a split-screen selfie, a
+        mirror beside them), only the part with their largest face. The image model copies whoever is in its
+        references, so a person twice there is drawn twice."""
+        import cv2
+
+        faces, _ = self.read(data)
+        groups = repeated(faces)
+        if not groups:
+            return data
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        x0, y0, x1, y1 = one_each(image, faces, groups)
+        if (x0, y0, x1, y1) == (0, 0, image.shape[1], image.shape[0]) or x1 - x0 < 64 or y1 - y0 < 64:
+            return data
+        logger.info("A reference showed the same person %d times; kept %d x %d of its %d x %d",
+                    sum(len(g) for g in groups), x1 - x0, y1 - y0, image.shape[1], image.shape[0])
+        return cv2.imencode(".png", image[y0:y1, x0:x1])[1].tobytes()
+
+    def repeats(self, data: bytes, people: dict[str, list[Path]]) -> int:
+        """How many faces too many a drawn picture has: each person seen more than once counts each extra time."""
+        faces, _ = self.read(data)
+        known = {name: self.prints_of(name, files) for name, files in people.items()}
+        return sum(len(group) - 1 for group in repeated(faces, known))
 
 
 def faces_line(matches: list[Match], her: str, name: str) -> str:

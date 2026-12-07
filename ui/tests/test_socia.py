@@ -640,6 +640,7 @@ def fake_services(chat_rounds: list[list[dict]], seen: dict):
         path = request.url.path
         if path == "/pictures":
             seen["picture"] = json.loads(request.content)
+            seen.setdefault("pictures", []).append(seen["picture"])
             return httpx.Response(202, json={"id": "p1", "status": "queued"})
         if path == "/pictures/p1":
             return httpx.Response(200, json={"id": "p1", "status": "done"})
@@ -1232,6 +1233,37 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(overlap_filter(boxes, np.array([0.6, 0.9, 0.7]), 0.4), [1, 2])
         self.assertEqual([place(b, 300) for b in boxes], ["left", "left", "right"])
 
+    def test_one_person_twice_is_found_and_cut_down_to_once(self):
+        import numpy as np
+
+        from app.faces import Face, one_each, repeated
+
+        def face(box, *direction):
+            vector = np.array([*direction, *[0.0] * (512 - len(direction))], dtype=np.float32)
+            return Face(box, 0.9, vector / np.linalg.norm(vector))
+
+        # The owner twice in a split-screen selfie (prints 0.72 alike there), and someone else.
+        him, again = face((260, 40, 340, 140), 1, 0), face((60, 40, 130, 130), 0.72, 0.69)
+        other = face((400, 50, 450, 110), 0, 0, 0, 1)
+        self.assertEqual(repeated([him, again, other]), [[0, 1]])
+        # Drawn copies less alike than that (0.5) are one person still when both are most like the same known
+        # person: here two photos of the owner, one like each copy.
+        owner = np.zeros((2, 512), dtype=np.float32)
+        owner[0, 0] = owner[1, 2] = 1.0
+        faint = face((60, 40, 130, 130), 0.5, 0, 0.866)
+        self.assertEqual(repeated([him, faint]), [])
+        self.assertEqual(repeated([him, faint], {"Pranjall": owner}), [[0, 1]])
+        self.assertEqual(repeated([him, other], {"Pranjall": owner}), [])
+        # The cut follows the split-screen's border (a hard line at x = 200), not halfway between the faces.
+        picture = np.full((200, 480, 3), 40, np.uint8)
+        picture[:, 200:] = 200
+        self.assertEqual(one_each(picture, [him, again], [[0, 1]]), (200, 0, 480, 200))
+        # Without such a line, halfway; and faces overlapping both ways are left as they are.
+        plain = np.full((200, 480, 3), 90, np.uint8)
+        self.assertEqual(one_each(plain, [him, again], [[0, 1]]), (195, 0, 480, 200))
+        close = face((300, 60, 380, 160), 1, 0)
+        self.assertEqual(one_each(plain, [him, close], [[0, 1]]), (0, 0, 480, 200))
+
     def test_which_messages_let_her_see_the_pictures(self):
         from app.chat import sees_pictures
 
@@ -1461,6 +1493,48 @@ class ConversationTests(unittest.TestCase):
         # A selfie of her alone does not.
         _, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "cute"}]], text="selfie babe!")
         self.assertEqual(len(seen["picture"]["references"]), 1)
+
+    def test_each_person_is_in_her_picture_once_by_face_recognition_before_and_after_drawing(self):
+        from app.persona import EACH_PERSON_ONCE
+
+        class Faces:
+            def __init__(self, extra):
+                self.extra, self.cut, self.checked, self.unloads = list(extra), [], [], 0
+
+            def once_each(self, data):
+                self.cut.append(data)
+                return b"cut " + data
+
+            def repeats(self, image, people):
+                self.checked.append(sorted(people))
+                return self.extra.pop(0)
+
+            def unload(self):
+                self.unloads += 1
+
+        call = {"function": {"name": "create_image", "arguments": {"description": "a selfie", "include_luna": True}}}
+        # 7 December: Sophia drew the owner twice. Drawn again, told more firmly, until no one is in it twice.
+        faces = Faces([1, 0])
+        _, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "here"}]], text="selfie?",
+                                faces=faces)
+        self.assertEqual(len(seen["pictures"]), 2)
+        self.assertNotIn(EACH_PERSON_ONCE, seen["pictures"][0]["prompt"])
+        self.assertTrue(seen["pictures"][1]["prompt"].endswith(EACH_PERSON_ONCE))
+        # Every reference went through the first pass, which cut someone seen twice down to once.
+        self.assertTrue(all(base64.b64decode(r).startswith(b"cut ") for r in seen["pictures"][0]["references"]))
+        self.assertEqual(faces.checked[0], ["Luna", "Pranjall"])
+        # The face models leave the GPU before each drawing: after the first pass and after each check.
+        self.assertEqual(faces.unloads, 3)
+        # Never more than PICTURE_ATTEMPTS drawings, and a picture still comes out.
+        faces = Faces([2, 1, 1])
+        events, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "here"}]],
+                                     text="selfie?", faces=faces)
+        self.assertEqual(len(seen["pictures"]), SociaConfig.PICTURE_ATTEMPTS)
+        self.assertIn("image", [e["type"] for e in events])
+        # A clean first picture is drawn once.
+        _, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "here"}]], text="selfie?",
+                                faces=Faces([0]))
+        self.assertEqual(len(seen["pictures"]), 1)
 
     def test_each_picture_of_her_takes_three_of_her_pictures_profile_among_them_and_notes_their_use(self):
         folder = self.config.references_dir(self.her["id"])
