@@ -21,7 +21,7 @@ x-update: &update
     delay: 5s
 
 x-ui: &ui
-  image: ghcr.io/pranjallk1995/luna-socia-ui:${LUNA_IMAGE_TAG:-v3.1.2}
+  image: ghcr.io/pranjallk1995/luna-socia-ui:${LUNA_IMAGE_TAG:-v3.2.0}
   working_dir: /workspace/ui
   environment:
     DATABASE_URL: postgresql://lunasocia:${POSTGRES_PASSWORD:-lunasocia-dev}@luna-sentia-db:5432/lunasocia
