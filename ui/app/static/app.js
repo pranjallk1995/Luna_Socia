@@ -2117,18 +2117,40 @@ async function loadMe(note) {
   if (note !== undefined) $("me-note").textContent = note;
 }
 
+// Medicine reminders: which girlfriend texts you when a medicine you track in Luna Vita is due.
+async function loadReminders() {
+  let choice, companions;
+  try {
+    [choice, { companions }] = await Promise.all([json("/api/reminders"), json("/api/companions")]);
+  } catch { return; }
+  const most = choice.chosen ? null : companions.find((her) => her.id === choice.companion);
+  $("reminders-from").replaceChildren(
+    element("option", { value: "", textContent: `The one you chat with most${most ? ` (${most.name})` : ""}`, selected: !choice.chosen }),
+    ...companions.map((her) => element("option", { value: String(her.id), textContent: her.name, selected: her.id === choice.chosen })));
+}
+
 function wireMe() {
   const dialog = $("me");
   document.querySelectorAll("[data-me]").forEach((button) => button.addEventListener("click", () => {
     $("me-note").textContent = "";
     background(loadMe());
     background(loadOwnerPhotos());
+    background(loadReminders());
     // The settings for the whole app are yours: the speaker, your Luna apps, and the models.
     background(loadStatus());
     background(showApps());
     background(drawSpeakers());
     dialog.showModal();
   }));
+  $("reminders-from").addEventListener("change", async () => {
+    const value = $("reminders-from").value;
+    const reply = await fetch("/api/reminders", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ companion_id: value ? Number(value) : null }),
+    }).catch(() => null);
+    $("reminders-note").textContent = reply?.ok ? "Saved. Her texts come from the one you chose." : "That could not be saved.";
+    background(loadReminders());
+  });
   $("me-save").addEventListener("click", async () => {
     const reply = await fetch("/api/owner", {
       method: "PUT", headers: { "Content-Type": "application/json" },

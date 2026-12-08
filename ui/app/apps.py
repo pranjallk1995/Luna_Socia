@@ -245,6 +245,21 @@ class LunaApps:
             "parameters": tools[name].inputSchema or {"type": "object", "properties": {}}}}
             for name in names if name in tools]
 
+    async def call_json(self, key: str, tool: str, arguments: dict[str, Any]) -> Any:
+        """A tool's whole answer as data, for Socia's own use (her reminders), not shortened for her context.
+        Raises NotConnected without the apps, and RuntimeError when the app answers with an error."""
+
+        async def called(session):
+            return await session.call_tool(tool, arguments, read_timeout_seconds=timedelta(seconds=CALL_SECONDS))
+
+        result = await self.session_call(APPS[key], called)
+        text = "\n".join(getattr(part, "text", "") or "" for part in result.content or [])
+        if getattr(result, "isError", False):
+            raise RuntimeError(f"{APPS[key].name} {tool} failed: {text[:300]}")
+        if getattr(result, "structuredContent", None):
+            return result.structuredContent
+        return json.loads(text)
+
     async def handle(self, name: str, arguments: dict[str, Any]) -> str:
         """Run one of her app tools (or an ``app__tool`` function) and return what she reads back."""
         if DIRECT_SEPARATOR in name:

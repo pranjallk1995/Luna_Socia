@@ -37,6 +37,7 @@ from app.images import ImageService
 from app import model_usage
 from app.memory import ExportError, MemoryReader, parse_export
 from app.persona import CHOICES, DEFAULT_PERSONA, REACTIONS, STYLES, VOICE_IDS, VOICES, clean_persona, example
+from app.reminders import MedicineReminders
 from app.store import SociaStore
 from app.visia import HiddenVault, VisiaError, picture_name, picture_tags
 from app.voice import SAMPLE, Voice
@@ -704,6 +705,23 @@ class SociaPages:
                              "has_picture": self.config.owner_picture_path.exists(),
                              "limits": {"name": SociaConfig.NAME_CHARS, "about": SociaConfig.ABOUT_CHARS}})
 
+    async def reminders(self, request: Request) -> Response:
+        """Who texts the owner when a medicine they track in Luna Vita is due: read, or chosen (PUT
+        {"companion_id": id, or null for the girlfriend they chat with most})."""
+        user = await self.owner(request)
+        if isinstance(user, Response):
+            return user
+        if request.method == "PUT":
+            try:
+                body = await request.json()
+            except ValueError:
+                return JSONResponse({"error": "Send the choice as JSON."}, 400)
+            chosen = body.get("companion_id") if isinstance(body, dict) else None
+            if chosen is not None and (not isinstance(chosen, int) or isinstance(chosen, bool) or await asyncio.to_thread(self.store.companion, chosen) is None):
+                return JSONResponse({"error": "There is no such girlfriend."}, 400)
+            await asyncio.to_thread(self.store.set_reminders_from, chosen)
+        return JSONResponse(await asyncio.to_thread(self.store.reminders_from))
+
     async def my_picture(self, request: Request) -> Response:
         """The owner's profile picture: shown, changed (POST) or removed (DELETE)."""
         user = await self.owner(request)
@@ -1001,8 +1019,15 @@ class SociaPages:
             self.reader.start()
         # Chats started before chats were named get a name, between her replies.
         naming = asyncio.create_task(self.conversation.name_old_chats())
+        # Her texts when a medicine tracked in Luna Vita is due (app/reminders.py).
+        reminders = None
+        if self.apps is not None:
+            reminders = MedicineReminders(self.store, self.apps, self.conversation.ollama, self.conversation.turn.locked)
+            reminders.start()
         yield
         naming.cancel()
+        if reminders:
+            await reminders.stop()
 
     def app(self) -> Starlette:
         return Starlette(lifespan=self.lifespan, routes=[
@@ -1020,6 +1045,7 @@ class SociaPages:
             Route(f"{self.her_path}/memory", self.memory, methods=["GET", "PUT"]),
             Route(f"{self.her_path}/memory/imports", self.memory_imports, methods=["POST", "DELETE"]),
             Route("/api/owner", self.me, methods=["GET", "PUT"]),
+            Route("/api/reminders", self.reminders, methods=["GET", "PUT"]),
             Route("/api/owner/picture", self.my_picture, methods=["GET", "POST", "DELETE"]),
             Route("/api/owner/avatar", self.my_avatar),
             Route("/api/owner/avatar/crop", self.my_avatar_crop, methods=["GET", "PUT", "DELETE"]),

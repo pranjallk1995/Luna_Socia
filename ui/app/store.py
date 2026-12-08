@@ -192,6 +192,16 @@ CREATE TABLE IF NOT EXISTS owner_profile (
     about TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Who texts the owner when a medicine they track in Luna Vita is due: none chosen, the one they chat with most.
+ALTER TABLE owner_profile ADD COLUMN IF NOT EXISTS reminders_from BIGINT REFERENCES companions(id) ON DELETE SET NULL;
+-- Doses she has texted about, so each one is a text once.
+CREATE TABLE IF NOT EXISTS medicine_reminders (
+    day DATE NOT NULL,
+    medicine_id BIGINT NOT NULL,
+    message_id BIGINT REFERENCES messages(id) ON DELETE SET NULL,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (day, medicine_id)
+);
 """
 
 COMPANION_COLUMNS = """c.*, stats.chats, stats.last_active, mem.sources, mem.read"""
@@ -774,6 +784,38 @@ class SociaStore:
                    ON CONFLICT (singleton) DO UPDATE SET name = EXCLUDED.name, about = EXCLUDED.about,
                      updated_at = now()
                    RETURNING name, about""", (name, about)).fetchone()
+
+    # Medicine reminders
+
+    def reminders_from(self) -> dict[str, Any]:
+        """Who texts the owner when a medicine is due: their choice (``chosen``), else the girlfriend they have
+        sent the most messages to; ``companion`` is None without any girlfriend."""
+        with self.connect() as db:
+            chosen = db.execute("SELECT reminders_from FROM owner_profile").fetchone()
+            chosen = chosen["reminders_from"] if chosen else None
+            most = db.execute(
+                "SELECT co.id FROM companions co LEFT JOIN chats c ON c.companion_id = co.id "
+                "LEFT JOIN messages m ON m.chat_id = c.id AND m.role = 'user' "
+                "GROUP BY co.id ORDER BY count(m.id) DESC, co.id LIMIT 1").fetchone()
+        return {"chosen": chosen, "companion": chosen or (most["id"] if most else None)}
+
+    def set_reminders_from(self, companion_id: int | None) -> None:
+        with self.connect() as db:
+            db.execute("""INSERT INTO owner_profile (reminders_from) VALUES (%s)
+                          ON CONFLICT (singleton) DO UPDATE SET reminders_from = EXCLUDED.reminders_from""",
+                       (companion_id,))
+
+    def reminded(self, day: Any) -> set[int]:
+        """The medicines she has texted about on a day."""
+        with self.connect() as db:
+            return {row["medicine_id"] for row in
+                    db.execute("SELECT medicine_id FROM medicine_reminders WHERE day = %s", (day,)).fetchall()}
+
+    def note_reminded(self, day: Any, medicine_ids: list[int], message_id: int) -> None:
+        with self.connect() as db:
+            for medicine_id in medicine_ids:
+                db.execute("INSERT INTO medicine_reminders (day, medicine_id, message_id) VALUES (%s, %s, %s) "
+                           "ON CONFLICT DO NOTHING", (day, medicine_id, message_id))
 
     # The Luna apps
 
