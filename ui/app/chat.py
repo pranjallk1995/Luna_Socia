@@ -17,7 +17,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
+
+# Pictures saved from some phone apps and sites end a few bytes short (often just the JPEG's end marker).
+# Read them anyway rather than refusing the upload: the picture itself is whole.
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 from app import poses
 from app.apps import APPS, DIRECT_SEPARATOR, LunaApps, app_tools_spec, apps_prompt, is_app_call
