@@ -32,6 +32,8 @@
 # 4. **What went in:** the picture's references and instruction.
 # 5. **The first pass:** each reference before and after `once_each`.
 # 6. **Redraw, before and after** (off until `MAKE = True`): the old way, then Socia's guarded way.
+# 6b. **Experiments** (off until `TRY = True`): one reference of her instead of several, and the
+#    number of people said first.
 # 7. **Compare**, and what to try next.
 #
 # Nothing is written to her database. Pictures and tables go to `results/05_one_person_once/`, which
@@ -273,7 +275,7 @@ faces.unload()
 # ## Step 6 · Redraw it, before and after (off until `MAKE = True`)
 #
 # - **before:** the way she drew it until now: the references as they are, and the old instruction
-#   (without "each person once"), drawn `TIMES` times.
+#   (today's without "each person once", wherever it says it), drawn `TIMES` times.
 # - **after:** Socia's `Conversation.drawn` itself: the first pass, then draw, check, and draw again,
 #   up to `PICTURE_ATTEMPTS` times. Every attempt is recorded, not only the one she keeps.
 #
@@ -287,7 +289,10 @@ if MAKE:
     stamp = OUT / time.strftime("%Y-%m-%d_%H%M%S")
     stamp.mkdir()
     people = known(pick["companion_id"], pick["her"])
-    old_prompt = prompt.replace(", each person once.", ".")
+    # "each person once" sits mid-sentence (her with you: "…their pictures, each person once, but not…")
+    # or ends one (her in your photo: "…as they are, each person once."); the old instruction had neither.
+    old_prompt = prompt.replace(", each person once,", ",").replace(", each person once.", ".")
+    assert old_prompt != prompt, "the instruction no longer says 'each person once': update how step 6 removes it"
     for n in range(TIMES):
         started = time.monotonic()
         async with watch(config, f"before {n + 1} of {TIMES}"):
@@ -327,6 +332,87 @@ if MAKE:
     for run in runs:
         label = f"{run['arm']} {run['run']}·{run['attempt']}: {run['extra']} extra" + (" (kept)" if run.get("kept") else "")
         thumb(boxed(run["image"], run["found"], run["rows"], run["groups"]), 360, label=label)
+
+# %% [markdown]
+# ## Step 6b · Experiments: fewer references, and the number of people first (off until `TRY = True`)
+#
+# Step 6 drew every attempt alike: a new seed and the retry line did not change the layout, so the
+# copies come from what goes in. Each variant here is drawn `TRIES` times, one attempt each (no
+# redraw), from the references after the first pass, the way Socia sends them:
+#
+# | Variant | Her references | Instruction |
+# |---|---|---|
+# | control | all of them | today's |
+# | one reference | only the first (her profile picture, when it was noted first) | today's, for one picture of her |
+# | head count | all of them | "There are exactly N people in the picture, each shown once." first |
+# | both | only the first | the head count first |
+#
+# N is her, plus you when your picture is used, plus the faces in your photo when she steps into
+# one. Remove variants from `VARIANTS` to save time: each drawing takes about a minute.
+
+# %%
+TRY = False
+TRIES = 2
+NUMBERS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+
+def head_count(kinds: list[str], refs: list[bytes]) -> str:
+    people = 1 + ("them" in kinds)
+    if "photo" in kinds:
+        people += len(faces.read(refs[kinds.index("photo")])[0])
+    noun = "person" if people == 1 else "people"
+    return f"There are exactly {NUMBERS.get(people, people)} {noun} in the picture, each shown once. "
+
+
+def variant(luna_count: int, count_first: bool) -> tuple[str, list[bytes]]:
+    """The instruction and the references for luna_count pictures of her, the head count first if asked."""
+    text, kinds = image_prompt(pick["prompt"], luna_count, with_photo, bool(yours))
+    pools = {kind: iter([data for data, k in zip(cut, order) if k == kind][:luna_count if kind == "luna" else None])
+             for kind in set(order)}
+    refs = [next(pools[kind]) for kind in kinds]
+    if count_first:
+        text = head_count(kinds, refs) + text
+    return text, refs
+
+
+VARIANTS = {"control": (len(hers), False), "one reference": (1, False),
+            "head count": (len(hers), True), "both": (1, True)}
+trials = []
+if TRY and not hers:
+    print("No references of her were noted for this picture (step 4): pick another one.")
+elif TRY:
+    trial_dir = OUT / f"{time.strftime('%Y-%m-%d_%H%M%S')}_6b"
+    trial_dir.mkdir()
+    people = known(pick["companion_id"], pick["her"])
+    texts = {}
+    for name, (count, first) in VARIANTS.items():
+        text, refs = texts[name] = variant(count, first)
+        for n in range(TRIES):
+            started = time.monotonic()
+            async with watch(config, f"{name} {n + 1} of {TRIES}"):
+                image = await images.generate(text, refs)
+            found, rows, groups = look(image, people)
+            faces.unload()
+            (trial_dir / f"{name.replace(' ', '-')}-{n + 1}.png").write_bytes(image)
+            trials.append({"variant": name, "run": n + 1, "references": len(refs), "faces": len(found),
+                           "extra": sum(len(g) - 1 for g in groups), "seconds": round(time.monotonic() - started),
+                           "image": image, "found": found, "rows": rows, "groups": groups, "prompt": text})
+    (trial_dir / "prompts.txt").write_text("\n\n".join(f"{name} ({len(refs)} references):\n{text}"
+                                                       for name, (text, refs) in texts.items()) + "\n")
+    with open(trial_dir / "trials.csv", "w", newline="") as file:
+        writer = csv.DictWriter(file, ["variant", "run", "references", "faces", "extra", "seconds", "prompt"],
+                                extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(trials)
+    for trial in trials:
+        thumb(boxed(trial["image"], trial["found"], trial["rows"], trial["groups"]), 360,
+              label=f"{trial['variant']} {trial['run']}: {trial['faces']} faces, {trial['extra']} extra")
+    table(trials, ["variant", "run", "references", "faces", "extra", "seconds"])
+    for name in VARIANTS:
+        rows = [t for t in trials if t["variant"] == name]
+        print(f"{name}: {sum(1 for t in rows if not t['extra'])} of {len(rows)} with each person once")
+else:
+    print("Set TRY = True to draw the experiments.")
 
 # %% [markdown]
 # ## Step 7 · Compare
