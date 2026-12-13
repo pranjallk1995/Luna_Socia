@@ -34,6 +34,7 @@
 # 6. **Redraw, before and after** (off until `MAKE = True`): the old way, then Socia's guarded way.
 # 6b. **Experiments** (off until `TRY = True`): one reference of her instead of several, and the
 #    number of people said first.
+# 6c. **Two passes** (off until `TWO_PASS = True`): the scene first without her, then her face put in.
 # 7. **Compare**, and what to try next.
 #
 # Nothing is written to her database. Pictures and tables go to `results/05_one_person_once/`, which
@@ -413,6 +414,107 @@ elif TRY:
         print(f"{name}: {sum(1 for t in rows if not t['extra'])} of {len(rows)} with each person once")
 else:
     print("Set TRY = True to draw the experiments.")
+
+# %% [markdown]
+# ## Step 6c · Two passes: the scene first, then her face (off until `TWO_PASS = True`)
+#
+# Step 6b: one reference of her stops the copies (0 extra faces in 4), but she takes that picture's
+# head tilt, smile and top every time; three references give her two or three times. Here her picture
+# never reaches the drawing of the scene:
+#
+# 1. **The scene:** drawn from her description alone, with "a woman" (`HER_LOOK` says roughly how she
+#    looks, so the face fits the hair and skin) and your picture or photo as usual. The image model
+#    picks her pose, angle, expression and clothes itself.
+# 2. **Her face:** an edit of that drawing, with her face (her first reference, cut to the face and
+#    hair) as `<image1>` and the drawing as `<image2>`, last, so the picture keeps the drawing's shape.
+#
+# Each run is two drawings (about two minutes). For each run: the scene, the result, its extra faces,
+# and whether face recognition knows her in it (**her score**, against `FACE_MATCH`).
+# Her in your photo is harder: "the woman" in the edit is ambiguous when your photo has women in it.
+
+# %%
+TWO_PASS = False
+TWO_PASS_RUNS = 3
+HER_LOOK = "a young woman with long dark wavy hair"
+FACE_MARGIN = 0.3  # how much wider than the face box the cut of her face is on each side (more above, for her hair)
+
+
+def face_cut(data: bytes) -> bytes:
+    """Her face and hair from a reference: the largest face's box, FACE_MARGIN larger on each side."""
+    found, _ = faces.read(data)
+    if not found:
+        return data
+    x1, y1, x2, y2 = max(found, key=lambda f: (f.box[2] - f.box[0]) * (f.box[3] - f.box[1])).box
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    w, h = x2 - x1, y2 - y1
+    # Her hair above and beside the face, but not her neck and top: those would be copied again.
+    box = (max(0, x1 - FACE_MARGIN * w), max(0, y1 - 2 * FACE_MARGIN * h),
+           min(image.width, x2 + FACE_MARGIN * w), min(image.height, y2 + 0.15 * h))
+    out = io.BytesIO()
+    image.crop(tuple(round(v) for v in box)).save(out, "PNG")
+    return out.getvalue()
+
+
+def scene_step() -> tuple[str, list[bytes]]:
+    """The first pass: her description with no picture of her."""
+    description = pick["prompt"].strip().rstrip(".")
+    theirs = [data for data, kind in zip(cut, order) if kind in ("them", "photo")]
+    if with_photo:
+        return (f"Add {HER_LOOK} into <image1>: {description}. Keep <image1>'s scene and people as they are, "
+                "each person once. Photorealistic, natural light.", theirs[:1])
+    if yours:
+        return (f"A new photorealistic photo of two people together, {HER_LOOK} and the person in <image1>: "
+                f"{description}. Keep <image1>'s face and identity exactly, but not their clothes, pose or "
+                "background unless asked. Each person once. Natural light.", theirs[:1])
+    return f"A new photorealistic photo of {HER_LOOK}: {description}. Natural light.", []
+
+
+FACE_STEP = ("Give the woman in <image2> the face and hair of the woman in <image1>, exactly as in <image1>. "
+             "Keep everything else in <image2> as it is: her pose, the angle of her head, her expression, her "
+             "clothes, the other people and the background. Each person once. Photorealistic.")
+
+passes = []
+if TWO_PASS and not hers:
+    print("No references of her were noted for this picture (step 4): pick another one.")
+elif TWO_PASS:
+    two_dir = OUT / f"{time.strftime('%Y-%m-%d_%H%M%S')}_6c"
+    two_dir.mkdir()
+    people = known(pick["companion_id"], pick["her"])
+    her_face = face_cut(next(data for data, kind in zip(cut, order) if kind == "luna"))
+    faces.unload()
+    (two_dir / "her-face.png").write_bytes(her_face)
+    scene_text, scene_refs = scene_step()
+    for n in range(TWO_PASS_RUNS):
+        started = time.monotonic()
+        async with watch(config, f"two passes {n + 1} of {TWO_PASS_RUNS}: the scene"):
+            scene = await images.generate(scene_text, scene_refs)
+        async with watch(config, f"two passes {n + 1} of {TWO_PASS_RUNS}: her face"):
+            image = await images.generate(FACE_STEP, [her_face, scene])
+        found, rows, groups = look(image, people)
+        faces.unload()
+        (two_dir / f"run-{n + 1}-scene.png").write_bytes(scene)
+        (two_dir / f"run-{n + 1}.png").write_bytes(image)
+        passes.append({"run": n + 1, "faces": len(found), "extra": sum(len(g) - 1 for g in groups),
+                       "her score": max((r[pick["her"]] for r in rows), default=0.0),
+                       "her": sum(1 for r in rows if r["who"] == pick["her"]),
+                       "seconds": round(time.monotonic() - started),
+                       "scene": scene, "image": image, "found": found, "rows": rows, "groups": groups})
+    (two_dir / "prompts.txt").write_text(f"scene ({len(scene_refs)} references):\n{scene_text}\n\n"
+                                         f"her face (her face, the scene):\n{FACE_STEP}\n")
+    with open(two_dir / "passes.csv", "w", newline="") as file:
+        writer = csv.DictWriter(file, ["run", "faces", "extra", "her", "her score", "seconds"], extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(passes)
+    thumbs([(her_face, "her face, as sent")], 200)
+    for run in passes:
+        thumbs([(run["scene"], f"run {run['run']}: the scene"),
+                (boxed(run["image"], run["found"], run["rows"], run["groups"]),
+                 f"with her face: {run['extra']} extra, her score {run['her score']}")], 360)
+    table(passes, ["run", "faces", "extra", "her", "her score", "seconds"])
+    print(f"{sum(1 for r in passes if not r['extra'] and r['her'] == 1)} of {len(passes)} with each person once "
+          f"and her recognised (FACE_MATCH {SociaConfig.FACE_MATCH})")
+else:
+    print("Set TWO_PASS = True to draw the two passes.")
 
 # %% [markdown]
 # ## Step 7 · Compare
