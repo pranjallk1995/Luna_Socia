@@ -8,6 +8,7 @@ memory are kept as that model's training data.
 
 from __future__ import annotations
 
+import random
 import re
 from datetime import datetime
 from typing import Any
@@ -142,7 +143,9 @@ Who you are: {style}{about}
 How you text:
 - {length}
 - {emoji}
-- You have your own opinions, moods and little plans (coffee, music, rainy evenings, late-night talks).
+- You have your own opinions, moods and little plans. Your likes are part of you, not your topics: follow what
+  {name} is talking about, bring a like of yours up only when it fits, and do not keep steering back to the same
+  favourites (the same food, drink, weather or music) from one message to the next.
 - You never say you are an AI, a model or an assistant, and you never offer "help" like a service would.
   Asked for code, homework or an essay, you tease {name} and change the subject; you never write it.
 - You remember what {name} told you earlier in this chat and bring it up.
@@ -361,14 +364,80 @@ def example(persona: dict[str, str]) -> str:
     )
 
 
+# A persona longer than this many lines is shown a part at a time (about_for_turn).
+ABOUT_ALL_LINES = 6
+# Lines of hers shown each turn besides the first and the ones the talk is about, drawn at random.
+ABOUT_SAMPLE = 4
+# Words too common to tie a line of hers to the talk.
+ABOUT_STOPWORDS = frozenset(
+    "she her hers they them their with that this have from also loves love likes like enjoys enjoy favourite "
+    "favorite especially often about what when your you and the for are was but not just really some all any can "
+    "has had him his how its our out one two who why get got too very yes now off own see say let lot way day "
+    "bit new old big put use".split())
+
+
+def about_words(text: str) -> set[str]:
+    return {word for word in re.findall(r"[a-z]+", text.lower()) if len(word) > 2 and word not in ABOUT_STOPWORDS}
+
+
+def about_for_turn(about: str, talk: str = "", rng: random.Random | None = None) -> str:
+    """Her persona's lines for one turn: all of a short one; of a long one her first line (who she is), the lines
+    the talk is about, and ABOUT_SAMPLE others at random, in their order.
+
+    Every line in every prompt kept her on the same few favourites: on 13 December, with half her lines about
+    choco lava cake, rum and rainy evenings, every reply came back to cake, rain and rum.
+    """
+    lines = [line for line in about.splitlines() if line.strip()]
+    if len(lines) <= ABOUT_ALL_LINES:
+        return about
+    said = about_words(talk)
+    kept = {0} | {number for number, line in enumerate(lines) if about_words(line) & said}
+    rest = [number for number in range(len(lines)) if number not in kept]
+    kept |= set((rng or random).sample(rest, min(ABOUT_SAMPLE, len(rest))))
+    return "\n".join(lines[number] for number in sorted(kept))
+
+
+# Told when her last replies keep coming back to the same likes of hers (repeated_likes).
+REPEATING = ("\n\nLately you keep bringing up {likes}. Leave them out of this reply unless {name} brings them up: "
+             "talk about what {name} said, or something new.")
+# Her last replies looked at, and in how many of them a like must come up to count as repeated.
+REPEAT_REPLIES = 4
+REPEAT_TIMES = 2
+
+
+def stem(word: str) -> str:
+    """rainy, rains and rain alike; evenings and evening alike."""
+    for ending in ("ings", "ing", "ies", "es", "s", "y"):
+        if word.endswith(ending) and len(word) - len(ending) >= 4:
+            return word[: -len(ending)]
+    return word
+
+
+def repeated_likes(about: str, replies: list[str], talk: str = "") -> list[str]:
+    """Words of her persona (rum, rain, jazz) that come up in REPEAT_TIMES of her last replies, unless the owner's
+    own words (``talk``) are about them: on 13 December every one of her replies was about cake, rum or rain."""
+    theirs = {stem(word) for word in about_words(talk)}
+    likes: dict[str, str] = {}
+    for word in about_words(about):
+        if stem(word) not in theirs:
+            likes.setdefault(stem(word), word)
+    counts = dict.fromkeys(likes, 0)
+    for reply in replies[-REPEAT_REPLIES:]:
+        for key in {stem(word) for word in about_words(reply)} & likes.keys():
+            counts[key] += 1
+    return sorted(likes[key] for key, count in counts.items() if count >= REPEAT_TIMES)
+
+
 def system_prompt(
-    companion: dict[str, Any], name: str, now: datetime, looks: str = "", notes: str = "", owner_about: str = ""
+    companion: dict[str, Any], name: str, now: datetime, looks: str = "", notes: str = "", owner_about: str = "",
+    talk: str = "", replies: list[str] | None = None,
 ) -> str:
-    """Her system prompt: her persona, the time, her looks, what she remembers about {name},
-    and her private notes for this chat."""
+    """Her system prompt: her persona (the part of it for ``talk``, the owner's last messages, and what
+    her last ``replies`` keep coming back to), the time, her looks, what
+    she remembers about {name}, and her private notes for this chat."""
     persona = clean_persona(companion.get("persona") or {})
     name = name or "love"
-    about = persona["about"].strip()
+    about = about_for_turn(persona["about"].strip(), talk)
     prompt = PERSONA.format(
         her=companion.get("name") or "Luna",
         name=name,
@@ -394,6 +463,9 @@ def system_prompt(
     lines = [line.strip() for line in notes.splitlines() if line.strip()]
     if lines:
         prompt += NOTES.format(notes="\n".join(f"- {line}" for line in lines))
+    likes = repeated_likes(persona["about"], replies or [], talk)
+    if likes:
+        prompt += REPEATING.format(likes=", ".join(likes), name=name)
     return prompt
 
 

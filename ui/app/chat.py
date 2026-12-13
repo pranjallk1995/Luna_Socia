@@ -207,7 +207,8 @@ OWNER_REFERENCE = "owner/"
 
 def plain_description(value: Any) -> str:
     """A picture's description as words: she sometimes nests the call's arguments inside it, as an object or as
-    its text ("{'description': \"A cozy coffee date...\"}" on 23 November)."""
+    its text ("{'description': \"A cozy coffee date...\"}" on 23 November), under any key ("{\"scene\": \"Luna in
+    her kitchen...\"}" on 13 December, which came out as the fallback selfie)."""
     for _ in range(3):
         if isinstance(value, str) and value.strip().startswith("{"):
             try:
@@ -218,7 +219,9 @@ def plain_description(value: Any) -> str:
                 except ValueError:
                     break
         if isinstance(value, dict):
-            value = value.get("description") or value.get("prompt") or ""
+            value = value.get("description") or value.get("prompt") or ". ".join(
+                text.strip().rstrip(".") for text in value.values()
+                if isinstance(text, str) and text.strip())
     return " ".join(str(value or "").split())
 
 
@@ -1108,8 +1111,12 @@ class Conversation:
         notes = "" if seeing else (chat or {}).get("notes") or ""
         owner = await asyncio.to_thread(self.store.owner_profile)
         companion = await self.recalled(companion, rows)
+        # What the owner said lately picks the lines of her persona she reads; her own words would keep her on
+        # the topics she keeps coming back to.
+        talk = " ".join(row["content"] or "" for row in rows[-6:] if row["role"] == "user")
         prompt = system_prompt(companion, name, self.now(timezone), await self.looks(companion["id"]), notes,
-                               owner.get("about") or "")
+                               owner.get("about") or "", talk,
+                               [row["content"] or "" for row in rows if row["role"] == "luna"])
         self.saw = seeing
         # She gets the camera only when the owner's message asks for a picture: a picture takes the GPU for
         # minutes, and "imma send you two images" got one nobody asked for.

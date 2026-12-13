@@ -23,7 +23,7 @@ from app.config import SociaConfig
 from app.store import undone, with_line_replaced, without_fact
 from app.images import ImageError, ImageService
 from app.ollama import Ollama
-from app.persona import DEFAULT_PERSONA, clean_persona, image_prompt, system_prompt
+from app.persona import DEFAULT_PERSONA, about_for_turn, repeated_likes, clean_persona, image_prompt, system_prompt
 from app.voice import Voice, language, speakable
 from app.web import create_app
 
@@ -783,6 +783,31 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(plain_description("{'description': \"A cozy coffee date\", 'include_luna': True}"), "A cozy coffee date")
         self.assertEqual(plain_description({"description": {"description": "Me at the beach"}}), "Me at the beach")
         self.assertEqual(plain_description("  Me  on the couch "), "Me on the couch")
+        # 13 December: the description under "scene", beside the call's flags, came out as the fallback selfie.
+        self.assertEqual(plain_description('{"scene": "Luna in her kitchen, baking.", "include_luna": true}'),
+                         "Luna in her kitchen, baking")
+        self.assertEqual(plain_description({"scene": "In the kitchen.", "outfit": "an apron"}),
+                         "In the kitchen. an apron")
+
+    def test_a_long_persona_is_shown_a_part_at_a_time(self) -> None:
+        import random
+        lines = ["- She is 25, from Mumbai."] + [f"- She likes thing{n} a lot." for n in range(12)] + [
+            "- She plays the saxophone on rainy evenings."]
+        about = "\n".join(lines)
+        shown = about_for_turn(about, "play me something on the saxophone", random.Random(1)).splitlines()
+        self.assertEqual(shown[0], lines[0])
+        self.assertIn(lines[-1], shown)
+        self.assertEqual(len(shown), 2 + 4)
+        self.assertEqual(shown, [line for line in lines if line in shown])
+        self.assertEqual(about_for_turn("- One.\n- Two.", "anything"), "- One.\n- Two.")
+
+    def test_likes_she_keeps_bringing_up_are_named(self) -> None:
+        about = "- She loves rum and rainy evenings.\n- She plays jazz."
+        replies = ["Rum and rain tonight?", "Some jazz in the rain", "Rum makes it better", "Hi"]
+        self.assertEqual(repeated_likes(about, replies), ["rainy", "rum"])
+        # The owner talking about rain makes it fair game.
+        self.assertEqual(repeated_likes(about, replies, "it is raining here"), ["rum"])
+        self.assertEqual(repeated_likes(about, ["Hello", "How was work?"]), [])
 
     def test_her_copy_of_a_reaction_note_is_taken_out(self):
         self.assertEqual(without_written_pictures('[Reacted 😘 to your message: "Another selfie…"]\nYou are adorable.'),
