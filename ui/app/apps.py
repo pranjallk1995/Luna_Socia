@@ -46,6 +46,8 @@ LUNA_APPS = (
     LunaApp("fiora", "Luna Fiora", "http://luna-fiora-mcp:8000/mcp", "their money: income, spending, budgets"),
     LunaApp("lexia", "Luna Lexia", "http://luna-lexia-mcp:8000/mcp", "their documents: payslips, statements, tax proofs"),
     LunaApp("lumia", "Luna Lumia", "http://luna-lumia-mcp:8000/mcp", "the lights at home"),
+    LunaApp("scientia", "Luna Scientia", "http://luna-scientia-mcp:8000/mcp",
+            "what they learned: chapters and summaries of their past conversations, to find and read"),
     LunaApp("vibia", "Luna Vibia", "http://luna-vibia-mcp:8000/mcp", "their music, which can play on the speakers at home"),
     LunaApp("visia", "Luna Visia", "http://luna-visia-mcp:8000/mcp", "their photo gallery"),
     LunaApp("vita", "Luna Vita", "http://luna-vita-mcp:8000/mcp", "their meals, nutrition and health"),

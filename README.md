@@ -33,7 +33,7 @@ you, from playing a song to dimming the lights.
 - **Photos and voice:** send text, voice messages, up to 3 photos or PDFs at once; she reads them, and replies aloud
   on the speaker you choose.
 - **Pictures of her:** selfies, pictures of the two of you, or her stepped into your photo, drawn from her face.
-- **Her phone:** she uses your Luna apps (Vibia, Lumia, Visia, Vita, Fiora, Lexia, Sentia) through their MCP tools,
+- **Her phone:** she uses your Luna apps (Vibia, Lumia, Visia, Vita, Fiora, Lexia, Scientia, Sentia) through their MCP tools,
   as you, once you connect them.
 - **Private:** the owner only. Pictures and documents can be kept among your hidden items in Visia and Lexia.
 

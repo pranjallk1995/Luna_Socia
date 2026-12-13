@@ -2368,7 +2368,7 @@ class LunaAppsTests(unittest.TestCase):
         self.store.set_apps_tokens("a", "r", 9e9)
         status = asyncio.run(self.apps.status())
         self.assertTrue(status["connected"])
-        self.assertEqual(len(status["apps"]), 7)
+        self.assertEqual(len(status["apps"]), 8)
         self.assertEqual([app["key"] for app in status["apps"] if app["running"]], ["vibia"])
 
     def test_a_long_answer_is_shortened_for_her(self):

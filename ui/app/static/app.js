@@ -811,8 +811,8 @@ async function forgetFact(id, item, line) {
 
 // Each Luna app's logo (copied from its page into static/apps), for her replies and the settings list.
 const appLogo = (key, className) => element("img", { className, src: `/static/apps/${key}.png`, alt: "", loading: "lazy" });
-const APP_NAMES = { fiora: "Luna Fiora", lexia: "Luna Lexia", lumia: "Luna Lumia", vibia: "Luna Vibia",
-                    visia: "Luna Visia", vita: "Luna Vita", sentia: "Luna Sentia" };
+const APP_NAMES = { fiora: "Luna Fiora", lexia: "Luna Lexia", lumia: "Luna Lumia", scientia: "Luna Scientia",
+                    vibia: "Luna Vibia", visia: "Luna Visia", vita: "Luna Vita", sentia: "Luna Sentia" };
 
 // What she did in your Luna apps for this reply.
 function usedApps(apps) {
