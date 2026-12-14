@@ -1365,6 +1365,12 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(calls, [{"function": {"name": "react", "arguments": {"emoji": "❤️"}}}])
         self.assertEqual(text, "Look at you, Mr. Poolside Prince 😉")
         self.assertEqual(written_reactions("I react: fast!")[0], [])
+        # 14 December, the call itself typed out: ".react" with its arguments on the next line, as her whole reply.
+        calls, text = written_reactions('.react\n{"emoji": "🔥"}')
+        self.assertEqual(calls, [{"function": {"name": "react", "arguments": {"emoji": "🔥"}}}])
+        self.assertEqual(text, "")
+        self.assertEqual(written_reactions('Missed you\nreact {"emoji":"💕"}')[1], "Missed you")
+        self.assertEqual(written_reactions("I react strongly to that")[0], [])
         events, _ = self.run_turn([[{"content": "react: 🔥\nWow, the pool!"}]], text="LOOK!!!", photo=png("red"))
         self.assertIn("reaction", [e["type"] for e in events])
         saved = next(e for e in events if e["type"] == "done")["message"]
@@ -1501,8 +1507,9 @@ class ConversationTests(unittest.TestCase):
         (folder / "1-aaaaaaaa.jpg").write_bytes(png("yellow"))
         call = {"function": {"name": "create_image", "arguments": {"description": "a selfie", "include_luna": True}}}
         _, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "here"}]], text="selfie?")
-        self.assertEqual(len(seen["picture"]["references"]), 3)
-        self.assertIn("<image1>, <image2> and <image3> are pictures of the same woman", seen["picture"]["prompt"])
+        # One picture of her a time: several were drawn as her two or three times.
+        self.assertEqual(len(seen["picture"]["references"]), 1)
+        self.assertIn("Keep the woman's face and identity exactly as in <image1>", seen["picture"]["prompt"])
         self.assertEqual(self.config.references(self.her["id"]), [folder / "1-aaaaaaaa.jpg", folder / "2-bbbbbbbb.jpg"])
 
     def test_a_selfie_together_sends_one_of_their_photos_too_and_notes_its_use(self):
@@ -1561,7 +1568,7 @@ class ConversationTests(unittest.TestCase):
                                 faces=Faces([0]))
         self.assertEqual(len(seen["pictures"]), 1)
 
-    def test_each_picture_of_her_takes_three_of_her_pictures_profile_among_them_and_notes_their_use(self):
+    def test_each_picture_of_her_takes_one_of_her_pictures_profile_among_them_and_notes_its_use(self):
         folder = self.config.references_dir(self.her["id"])
         folder.mkdir(parents=True)
         for number in range(1, 7):
@@ -1572,7 +1579,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(len(first), SociaConfig.PICTURE_REFERENCES)
         _, seen = self.run_turn([[{"content": "", "tool_calls": [call]}], [{"content": "here"}]], text="another selfie?")
         self.assertEqual(len(seen["picture"]["references"]), SociaConfig.PICTURE_REFERENCES)
-        self.assertEqual(len(seen["picture"]["references"]), 3)
+        self.assertEqual(len(seen["picture"]["references"]), 1)
         # Her profile picture is drawn like the others, and its uses are noted too.
         everything = {"profile.png", *(path.name for path in self.config.references(self.her["id"]))}
         self.assertLessEqual({row["reference"] for row in self.store.picture_references}, everything)

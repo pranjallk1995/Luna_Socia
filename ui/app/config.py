@@ -29,8 +29,10 @@ class SociaConfig:
     # More pictures of Luna besides her profile picture: they keep her face the same at other angles. Each
     # picture of her takes PICTURE_REFERENCES of these and her profile picture, drawn at random, the ones used most
     # lately least likely (app/poses.py), so her face and poses vary; each one more makes a picture slower.
+    # One at a time: the image model draws each reference's person, so three pictures of her came out as her
+    # two or three times, and every reference adds to the GPU memory a picture needs.
     MAX_REFERENCES: ClassVar[int] = 6
-    PICTURE_REFERENCES: ClassVar[int] = 3
+    PICTURE_REFERENCES: ClassVar[int] = 1
     # The owner's reactions on a picture of her that count as liking it, and how much each like raises the
     # chance of the pictures it used being drawn again (times ln(1 + likes)).
     LIKED_REACTIONS: ClassVar[tuple[str, ...]] = ("❤️", "😘", "🔥", "👍")

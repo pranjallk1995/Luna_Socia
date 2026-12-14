@@ -48,8 +48,11 @@ WRITTEN_TOOL_PICTURE = re.compile(
 # The brackets her history puts before the owner's messages ("[Reacted 😘 to your message: ...]"), copied into
 # a reply of hers.
 COPIED_REACTION = re.compile(r"^[ \t]*\[Reacted [^\]\n]*\][ \t]*\n?", re.MULTILINE)
-# A reaction she wrote out ("react: ❤️" on a line of its own) instead of calling the tool.
-WRITTEN_REACTION = re.compile(r"^[ \t]*react(?:ion)?\s*[:(]\s*[\"']?([^\s\"')]+)[\"')]*[ \t]*$\n?", re.IGNORECASE | re.MULTILINE)
+# A reaction she wrote out ("react: ❤️" on a line of its own) instead of calling the tool, or the call itself typed
+# out with its arguments (".react" then {"emoji": "🔥"} on the next line, on 14 December).
+WRITTEN_REACTION = re.compile(
+    r"^[ \t]*[./]?react(?:ion)?\s*(?:[:(]\s*[\"']?([^\s\"')]+)[\"')]*"
+    r"|:?\s*\{\s*\"emoji\"\s*:\s*\"([^\"]+)\"\s*\})[ \t]*$\n?", re.IGNORECASE | re.MULTILINE)
 # A remember call she typed out ('remember {"about":"them","fact":"..."}') instead of making it.
 WRITTEN_REMEMBER = re.compile(r"\b(remember|forget)\s*(\{[^{}]*\})", re.IGNORECASE)
 # A note she wrote out (note("the moon")) instead of calling the tool: taken out and kept as one.
@@ -575,7 +578,7 @@ def without_written_pictures(text: str) -> str:
 
 def written_reactions(text: str) -> tuple[list[dict[str, Any]], str]:
     """react calls for the reactions she wrote out instead of calling the tool, and her text without them."""
-    calls = [{"function": {"name": "react", "arguments": {"emoji": match.group(1)}}}
+    calls = [{"function": {"name": "react", "arguments": {"emoji": match.group(1) or match.group(2)}}}
              for match in WRITTEN_REACTION.finditer(text)]
     return calls, WRITTEN_REACTION.sub("", text).strip() if calls else text
 

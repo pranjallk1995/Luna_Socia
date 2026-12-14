@@ -1383,6 +1383,27 @@ function replyElement() {
   return { element, typing, bubble: null, developing: null };
 }
 
+// A picture takes a minute or more: the placeholder and the presence line count the seconds while she draws it.
+function clock(seconds) {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+function startPictureTimer(reply) {
+  const started = Date.now();
+  const tick = () => {
+    reply.pictureSeconds = Math.floor((Date.now() - started) / 1000);
+    const label = `taking a picture… ${clock(reply.pictureSeconds)}`;
+    if (reply.developing) reply.developing.textContent = label;
+    setPresence(label, true);
+  };
+  tick();
+  reply.pictureTimer = setInterval(tick, 1000);
+}
+function stopPictureTimer(reply) {
+  if (!reply.pictureTimer) return;
+  clearInterval(reply.pictureTimer);
+  reply.pictureTimer = null;
+}
+
 function handle(event, reply) {
   const follow = nearBottom();
   switch (event.type) {
@@ -1445,19 +1466,21 @@ function handle(event, reply) {
     case "image_started":
       reply.developing = document.createElement("div");
       reply.developing.className = "sc-developing";
-      reply.developing.textContent = "taking a picture…";
       reply.element.prepend(reply.developing);
-      setPresence("taking a picture…", true);
+      startPictureTimer(reply);
       break;
     case "image":
+      stopPictureTimer(reply);
       reply.developing?.replaceWith(picture(event.url));
       reply.developing = null;
+      if (reply.pictureSeconds !== undefined) setPresence(`picture took ${clock(reply.pictureSeconds)}`);
       break;
     case "error": {
       const error = document.createElement("div");
       error.className = "sc-error";
       error.textContent = event.text;
       reply.element.append(error);
+      stopPictureTimer(reply);
       reply.developing?.remove();
       break;
     }
@@ -1465,7 +1488,16 @@ function handle(event, reply) {
       // What she saved for every chat: shown under her reply when it is done, which carries it.
       break;
     case "done": {
+      stopPictureTimer(reply);
       const finished = messageElement(event.message);
+      // How long her picture took, under it until the chat is opened again (it is not saved).
+      const figure = finished.querySelector(".sc-figure");
+      if (figure && reply.pictureSeconds !== undefined) {
+        const took = document.createElement("div");
+        took.className = "sc-picture-time";
+        took.textContent = `drawn in ${clock(reply.pictureSeconds)}`;
+        figure.after(took);
+      }
       reply.element.querySelectorAll(".sc-error").forEach((error) => finished.append(error));
       reply.element.replaceWith(finished);
       if (state.voice && event.message.content) background(speak(event.message.id));
@@ -1525,6 +1557,7 @@ async function send(words) {
     handle({ type: "error", text: error.message }, reply);
     reply.typing.remove();
   } finally {
+    stopPictureTimer(reply);
     state.sending = false;
     $("send").disabled = false;
     setPresence("online");
@@ -1569,6 +1602,7 @@ async function resend(id) {
     handle({ type: "error", text: error.message }, reply);
     reply.typing.remove();
   } finally {
+    stopPictureTimer(reply);
     state.sending = false;
     $("send").disabled = false;
     setPresence("online");

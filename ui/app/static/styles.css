@@ -281,6 +281,8 @@ button, textarea, input, select { font: inherit; color: inherit; }
   animation: sc-shimmer 1.6s linear infinite; color: var(--lv-muted); font-size: var(--luna-text-small);
 }
 @keyframes sc-shimmer { to { background-position: -150% 0; } }
+.sc-developing, .sc-picture-time { font-variant-numeric: tabular-nums; }
+.sc-picture-time { color: var(--lv-muted); font-size: var(--luna-text-small); margin: 0.15rem 0 0.35rem; }
 @media (prefers-reduced-motion: reduce) { .sc-typing i, .sc-developing, .sc-card { animation: none; transition: none; } }
 
 /* Composer */
