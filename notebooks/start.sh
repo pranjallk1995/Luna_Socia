@@ -35,5 +35,6 @@ docker build -q --build-arg BASE="$base" --build-arg UID="$(id -u)" --build-arg 
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" --network luna_sentia_network --env-file "$here/.socia.env" \
   --gpus all -v luna_socia_data:/data:ro -v "$repo:/workspace" \
-  -v luna_socia_training:/training luna-socia-notebooks:local >/dev/null
+  -v luna_socia_training:/training -v luna_sentia_imagegen:/imagegen:ro \
+  -v "$(dirname "$repo")/Luna_Sentia/imagegen:/sentia-imagegen:ro" luna-socia-notebooks:local >/dev/null
 echo "Running: docker exec -it $name python ..."

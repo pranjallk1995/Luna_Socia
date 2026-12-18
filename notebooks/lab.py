@@ -170,7 +170,7 @@ def message_after(store: SociaStore, message: dict[str, Any]) -> dict[str, Any] 
 def table(rows: list[dict[str, Any]], columns: list[str], width: int = 70) -> None:
     """Rows as a small table."""
     head = "| " + " | ".join(columns) + " |\n|" + "---|" * len(columns) + "\n"
-    body = "".join("| " + " | ".join(" ".join(str(row.get(c) or "").split())[:width].replace("|", "/")
+    body = "".join("| " + " | ".join(" ".join(str("" if row.get(c) is None else row.get(c)).split())[:width].replace("|", "/")
                                      for c in columns) + " |\n" for row in rows)
     display(Markdown(head + body))
 
