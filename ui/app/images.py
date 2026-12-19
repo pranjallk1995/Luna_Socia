@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from collections.abc import Callable
 
 import httpx
 
@@ -21,6 +22,9 @@ from app.config import SociaConfig
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 1.0
+
+# Told each stage the image service reports for a picture: queued, reading, drawing.
+Progress = Callable[[str], None]
 
 
 class ImageError(RuntimeError):
@@ -44,11 +48,11 @@ class ImageService:
         except (httpx.HTTPError, ValueError):
             return False
 
-    async def generate(self, prompt: str, references: list[bytes]) -> bytes:
+    async def generate(self, prompt: str, references: list[bytes], progress: Progress | None = None) -> bytes:
         for sharer in self.gpu_sharers:
             await asyncio.to_thread(sharer.release)
         try:
-            return await self.draw(prompt, references)
+            return await self.draw(prompt, references, progress)
         finally:
             # Back in the background: her reply with the picture does not wait for them.
             for sharer in self.gpu_sharers:
@@ -56,7 +60,7 @@ class ImageService:
                 self.resuming.add(task)
                 task.add_done_callback(self.resuming.discard)
 
-    async def draw(self, prompt: str, references: list[bytes]) -> bytes:
+    async def draw(self, prompt: str, references: list[bytes], progress: Progress | None = None) -> bytes:
         reply = await self.client.post("/pictures", json={
             "prompt": prompt, "resolution": self.config.image_resolution,
             "references": [base64.b64encode(image).decode() for image in references]})
@@ -65,7 +69,7 @@ class ImageService:
         picture = reply.json()["id"]
         done = False
         try:
-            image = await asyncio.wait_for(self.result(picture), SociaConfig.IMAGE_TIMEOUT_SECONDS)
+            image = await asyncio.wait_for(self.result(picture, progress), SociaConfig.IMAGE_TIMEOUT_SECONDS)
             done = True
             return image
         finally:
@@ -79,13 +83,17 @@ class ImageService:
         except httpx.HTTPError:
             logger.warning("Could not stop the picture %s", picture)
 
-    async def result(self, picture: str) -> bytes:
+    async def result(self, picture: str, progress: Progress | None = None) -> bytes:
+        stage = None
         while True:
             await asyncio.sleep(POLL_SECONDS)
             reply = await self.client.get(f"/pictures/{picture}")
             if reply.status_code == 404:
                 raise ImageError("The image service lost the picture (was it restarted?).")
             state = reply.json()
+            if progress and state.get("status") in ("queued", "reading", "drawing") and state["status"] != stage:
+                stage = state["status"]
+                progress(stage)
             if state.get("status") == "done":
                 image = await self.client.get(f"/pictures/{picture}/image")
                 image.raise_for_status()

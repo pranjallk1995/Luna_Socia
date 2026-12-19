@@ -16,7 +16,7 @@ import httpx
 from PIL import Image
 from starlette.testclient import TestClient
 
-from app.chat import (quoted, reply_note, serialize, TOGETHER, plain_description, unanswered, written_picture, shown_part, ASKS_FOR_PICTURE, asks_for_picture, PICTURE_PROMISE, written_calls, written_reactions, written_remembers, clean_name, Conversation, model_messages, with_secret_nudge, without_written_pictures,
+from app.chat import (picture_context, quoted, reply_note, serialize, TOGETHER, plain_description, unanswered, written_picture, shown_part, ASKS_FOR_PICTURE, asks_for_picture, PICTURE_PROMISE, written_calls, written_reactions, written_remembers, clean_name, Conversation, model_messages, with_secret_nudge, without_written_pictures,
                       written_notes, written_picture)
 from app.memory import ExportError, MemoryReader, fact_lines, facts_about_her, facts_about_them, parse_export, their_words
 from app.config import SociaConfig
@@ -2019,6 +2019,34 @@ class FakeOllama:
     async def complete(self, prompt):
         self.prompts.append(prompt)
         return self.answers(prompt)
+
+
+class PictureAskedByMeaningTests(unittest.TestCase):
+    """15 December: "yeah sure... can you do another pose in this outfit?" after her "Want another shot?" passed
+    every word check, so she got no camera and described a picture she never took."""
+
+    ROWS = [{"role": "luna", "content": "That's one of my favourite poses. Want another shot?", "image_id": None},
+            {"role": "user", "content": "yeah sure... can you do another pose in this outfit?... you look amazing!...",
+             "image_id": None}]
+
+    def asked(self, answer, rows=None):
+        conversation = Conversation(None, None, FakeOllama(lambda prompt: answer), None)
+        return asyncio.run(conversation.asks_by_meaning("Luna", "Pranjall", rows or self.ROWS))
+
+    def test_words_of_theirs_that_ask_give_her_the_camera(self):
+        self.assertFalse(any(asks_for_picture(row["content"]) for row in self.ROWS))
+        self.assertTrue(picture_context(self.ROWS))
+        self.assertTrue(self.asked('"can you do another pose in this outfit?"'))
+
+    def test_none_or_words_they_did_not_write_do_not(self):
+        self.assertFalse(self.asked("NONE"))
+        self.assertFalse(self.asked("send me a selfie"))
+
+    def test_only_a_chat_about_pictures_is_asked_about(self):
+        self.assertFalse(picture_context([{"role": "luna", "content": "How was your day?", "image_id": None},
+                                          {"role": "user", "content": "long, at work", "image_id": None}]))
+        self.assertTrue(picture_context([{"role": "luna", "content": "", "image_id": 7},
+                                         {"role": "user", "content": "there it is!", "image_id": None}]))
 
 
 class MemoryReaderTests(unittest.TestCase):

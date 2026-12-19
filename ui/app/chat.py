@@ -96,6 +96,12 @@ ASKS_IN_TEXT = re.compile(r"\b(?:selfie|pic|picture|photo|nude|snap)s?\b|\bsend 
                           re.IGNORECASE)
 
 
+def picture_context(rows: list[dict[str, Any]]) -> bool:
+    """Whether the chat is about pictures lately, so a message the word checks pass over may still ask for one: a
+    picture of hers or picture talk in the last messages, or the owner's waiting words about a pose or shot."""
+    return any(row.get("image_id") or PICTURE_TALK.search(row["content"] or "") for row in rows[-4:])
+
+
 # A short go-ahead ("another one?", "yes please", "click!!"): asks for a picture only right after picture talk.
 FOLLOW_UP = re.compile(
     r"^\W*(?:\w+\W+){0,3}?(?:another|one more|again|more|yes+|yeah|yep|yup|sure|please|pls|ok(?:ay)?|go(?: ahead| on)?|"
@@ -508,6 +514,17 @@ Does {her}'s last message send a picture of herself, or say she is sending or ab
 answer only NONE. If it does, describe that picture in detail in English, as {her} would for her camera: the place,
 the light, what she wears (or that she is naked, if that is what was asked for), her pose and expression, and the
 camera (selfie, mirror shot, candid). Answer only the description, starting with "I"."""
+# Asked of the chat model when the word checks find no ask for a picture, in a chat about pictures.
+ASK_PROMPT = """The end of a private chat between {name} and {her}, {name}'s girlfriend ([sent a picture] marks a
+picture {her} sent):
+
+{transcript}
+
+{name}'s last message: "{last}"
+
+Copy, word for word, the words of that last message that ask {her} to take or send a new picture of herself (a
+photo, selfie, pose, shot or look she has not sent yet), and nothing else. If no words in it ask for that (praise or
+reactions to a picture she already sent do not), answer only NONE."""
 PICTURE_SENT = "The picture was sent."
 # How often chats that could not be named are tried again.
 NAME_RECHECK_SECONDS = 600
@@ -1125,6 +1142,8 @@ class Conversation:
         # minutes, and "imma send you two images" got one nobody asked for.
         may_draw = (any(asks_for_picture(row["content"] or "", seeing) for row in unanswered(rows))
                     or (not seeing and follows_picture_talk(rows)))
+        if not may_draw and not seeing and picture_context(rows):
+            may_draw = await self.asks_by_meaning(companion["name"], name, rows)
         tools = TOOLS if may_draw else [tool for tool in TOOLS if tool["function"]["name"] != "create_image"]
         turn = Turn(companion, chat_id, name, rows, seeing, may_draw, tools)
         if seeing:
@@ -1498,6 +1517,26 @@ class Conversation:
             return None
         await asyncio.to_thread(self.store.set_reaction, rows[-1]["id"], emoji)
         return {"message_id": rows[-1]["id"], "reaction": emoji}
+
+    async def asks_by_meaning(self, her: str, name: str, rows: list[dict[str, Any]]) -> bool:
+        """Whether the owner's last message asks for a picture of her, as the chat model reads it: the word checks
+        missed "yeah sure... can you do another pose in this outfit?" after her "Want another shot?" (15 December),
+        and she described a picture she could not take."""
+        lines = [f"{her if row['role'] == 'luna' else name}: {' '.join((row['content'] or '').split())[:300]}"
+                 + (" [sent a picture]" if row.get("image_id") and row["role"] == "luna" else "")
+                 for row in rows[-6:] if row["content"] or row.get("image_id")]
+        try:
+            last = " ".join((rows[-1]["content"] or "").split())[:300] if rows else ""
+            answer = await self.ollama.complete(ASK_PROMPT.format(her=her, name=name, transcript="\n".join(lines),
+                                                                  last=last))
+        except Exception as error:  # noqa: BLE001 - no camera, as before
+            logger.warning("Could not check for a picture asked for: %s", error)
+            return False
+        # The words must be in the message: a quote it made up asks for nothing.
+        quote = " ".join(answer.strip().strip("\"'*").split()).casefold().rstrip(".!?… ")
+        asked = len(quote) > 3 and not quote.startswith("none") and quote in " ".join(last.split()).casefold()
+        logger.info("Picture asked for, by meaning: %s (%r)", "yes" if asked else "no", answer[:40])
+        return asked
 
     async def promised_picture(self, her: str, name: str, rows: list[dict[str, Any]],
                                text: str) -> dict[str, Any] | None:
